@@ -21,6 +21,7 @@ import keiyoushi.source.SMangaUpdate
 import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
+import keiyoushi.utils.toJsonElement
 import keiyoushi.utils.tryParse
 import kotlinx.serialization.json.JsonElement
 import okhttp3.Headers
@@ -38,6 +39,7 @@ import okio.cipherSource
 import java.io.IOException
 import java.security.MessageDigest
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Locale
 import java.util.TimeZone
 import javax.crypto.Cipher
@@ -182,11 +184,11 @@ abstract class DCUniverseInfinite :
 
     // Popular
 
-    override suspend fun getPopularManga(page: Int): MangasPage = search(page, null, SORTS[0], FilterList())
+    override suspend fun getPopularManga(page: Int): MangasPage = search(page, null, SORT_RECENTLY_UPDATED, FilterList(), trendingOnly = true)
 
     // Latest
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage = search(page, null, SORTS[0], FilterList())
+    override suspend fun getLatestUpdates(page: Int): MangasPage = search(page, null, SORT_RECENTLY_UPDATED, FilterList())
 
     // Search
 
@@ -203,17 +205,28 @@ abstract class DCUniverseInfinite :
         return fetchSeries(uuid).toSManga(emptyList())
     }
 
-    private suspend fun search(page: Int, query: String?, sort: SortOption, filters: FilterList): MangasPage {
-        val filterEntries = buildList {
-            filters.firstInstanceOrNull<EraFilter>()?.selectedValue?.takeIf { it.isNotEmpty() }
-                ?.let { add(""""eras":${it.jsonStr()}""") }
-            filters.firstInstanceOrNull<FormatFilter>()?.selectedValue?.takeIf { it.isNotEmpty() }
-                ?.let { add(""""art_style_tags":${it.jsonStr()}""") }
-            filters.firstInstanceOrNull<CharacterFilter>()?.state?.trim()?.takeIf { it.isNotEmpty() }
-                ?.let { add(""""character_tags":${it.jsonStr()}""") }
-            filters.firstInstanceOrNull<ImprintFilter>()?.state?.trim()?.takeIf { it.isNotEmpty() }
-                ?.let { add(""""imprints":${it.jsonStr()}""") }
+    private suspend fun search(
+        page: Int,
+        query: String?,
+        sort: SortOption,
+        filters: FilterList,
+        trendingOnly: Boolean = false,
+    ): MangasPage {
+        val filterMap = linkedMapOf<String, String>()
+        filters.filterIsInstance<BrowseFilter>().forEach { filter ->
+            filter.selected?.let { filterMap[it.key] = it.value.jsonStr() }
         }
+        if (trendingOnly) filterMap[TRENDING_KEY] = TRENDING_VALUE.jsonStr()
+        val from = filters.firstInstanceOrNull<YearFromFilter>()?.selectedYear
+        val to = filters.firstInstanceOrNull<YearToFilter>()?.selectedYear
+        if (from != null || to != null) {
+            filterMap["first_released"] = buildList {
+                add(""""type":"range"""")
+                from?.let { add(""""from":"$it-01-01"""") }
+                to?.let { add(""""to":"$it-12-31"""") }
+            }.joinToString(",", "{", "}")
+        }
+        val filterEntries = filterMap.map { (key, value) -> "${key.jsonStr()}:$value" }
         val seriesFilters = "{" + filterEntries.joinToString(",") + "}"
         val body = buildString {
             append("{")
@@ -256,25 +269,31 @@ abstract class DCUniverseInfinite :
         fetchChapters: Boolean,
     ): SMangaUpdate {
         val seriesUuid = (baseUrl + manga.url).toHttpUrl().pathSegments.last()
-        // Series responses carry no creator info; it only exists per issue, so
-        // details need at least the first page of issues.
-        val books = if (fetchChapters) fetchAllBooks(seriesUuid) else fetchBooksPage(seriesUuid, 1).values
-        val details = if (fetchDetails) fetchSeries(seriesUuid).toSManga(books) else manga
-        val chapterList = if (fetchChapters) books.toSChapters() else chapters
+        val series = fetchSeries(seriesUuid)
+        // Series have separate book lists per type (issues, volumes, omnibus editions).
+        val types = series.num_books.keys.ifEmpty { setOf("issue") }.sortedBy { BOOK_TYPES.indexOf(it).takeIf { i -> i >= 0 } ?: BOOK_TYPES.size }
+        val booksByType = if (fetchChapters) {
+            types.associateWith { fetchAllBooks(seriesUuid, it) }
+        } else {
+            // Creator info only exists per book, so details need at least one page of books.
+            types.firstOrNull()?.let { mapOf(it to fetchBooksPage(seriesUuid, it, 1).values) }.orEmpty()
+        }
+        val details = if (fetchDetails) series.toSManga(booksByType.values.flatten()) else manga
+        val chapterList = if (fetchChapters) booksByType.flatMap { (type, books) -> books.toSChapters(type) } else chapters
         return SMangaUpdate(details, chapterList)
     }
 
     private suspend fun fetchSeries(uuid: String): SeriesDto = client.get("$apiUrl/comics/1/series/$uuid/?trans=en", headers, Fetch.XHR).parseAs()
 
-    private suspend fun fetchBooksPage(seriesUuid: String, page: Int): SeriesBooksDto = client.get("$apiUrl/comics/1/series/$seriesUuid/books/issue?page=$page&trans=en", headers, Fetch.XHR).parseAs()
+    private suspend fun fetchBooksPage(seriesUuid: String, type: String, page: Int): SeriesBooksDto = client.get("$apiUrl/comics/1/series/$seriesUuid/books/$type?page=$page&trans=en", headers, Fetch.XHR).parseAs()
 
-    private suspend fun fetchAllBooks(seriesUuid: String): List<SeriesBookDto> {
-        var result = fetchBooksPage(seriesUuid, 1)
+    private suspend fun fetchAllBooks(seriesUuid: String, type: String): List<SeriesBookDto> {
+        var result = fetchBooksPage(seriesUuid, type, 1)
         val books = result.values.toMutableList()
         var page = 1
         while (page < result.num_pages) {
             page++
-            result = fetchBooksPage(seriesUuid, page)
+            result = fetchBooksPage(seriesUuid, type, page)
             if (result.values.isEmpty()) break
             books.addAll(result.values)
         }
@@ -297,8 +316,8 @@ abstract class DCUniverseInfinite :
         status = SManga.UNKNOWN
     }
 
-    private suspend fun List<SeriesBookDto>.toSChapters(): List<SChapter> {
-        val indexed = mapIndexed { index, book -> book to book.toSChapter(index) }
+    private suspend fun List<SeriesBookDto>.toSChapters(type: String): List<SChapter> {
+        val indexed = mapIndexed { index, book -> book to book.toSChapter(index, type) }
         val visible = if (preferences.getBoolean(PREF_HIDE_LOCKED, false)) {
             refreshSessionCookie()
             indexed.filter { (book, _) -> canRead(book.uuid) }
@@ -317,10 +336,12 @@ abstract class DCUniverseInfinite :
         false
     }
 
-    private fun SeriesBookDto.toSChapter(index: Int): SChapter = SChapter.create().apply {
+    private fun SeriesBookDto.toSChapter(index: Int, type: String): SChapter = SChapter.create().apply {
         url = "/comics/book/${slug ?: "comic"}/$uuid"
         name = title ?: issue_number?.let { "Issue #$it" } ?: "Issue"
-        chapter_number = issue_number?.toFloatOrNull() ?: (index + 1).toFloat()
+        // Collected editions have no issue number; -1 marks the number as unknown.
+        chapter_number = if (type == "issue") issue_number?.toFloatOrNull() ?: (index + 1).toFloat() else -1f
+        scanlator = BOOK_TYPE_LABELS[type] ?: type.replaceFirstChar { it.uppercase() }
         date_upload = dateFormatDay.tryParse(publish_date ?: release_date)
     }
 
@@ -397,13 +418,54 @@ abstract class DCUniverseInfinite :
 
     // Filters
 
+    override val supportsFilterFetching = true
+
+    // The site's /comics page embeds its browse filter config as escaped JSON.
+    override suspend fun fetchFilterData(): JsonElement {
+        val html = client.get("$baseUrl/comics", headers, Fetch.DOCUMENT).body.string()
+        val sections = mutableListOf<BrowseSectionDto>()
+        var i = html.indexOf(BROWSE_SECTIONS_KEY)
+        while (i != -1) {
+            val start = html.indexOf('[', i)
+            if (start == -1) break
+            var depth = 0
+            var end = start
+            while (end < html.length) {
+                when (html[end]) {
+                    '[' -> depth++
+                    ']' -> if (--depth == 0) break
+                }
+                end++
+            }
+            if (end >= html.length) break
+            val raw = html.substring(start, end + 1).replace("\\\"", "\"").replace("\\\\", "\\")
+            sections += raw.parseAs<List<BrowseSectionDto>>()
+            i = html.indexOf(BROWSE_SECTIONS_KEY, end)
+        }
+        return sections
+            .filter { it.documentType == "comicseries" }
+            .distinctBy { it.name }
+            .map { section ->
+                FilterSection(
+                    section.name,
+                    section.browseFilters.mapNotNull { filter ->
+                        // Date ranges have their own year filters.
+                        val search = filter.search.singleOrNull()?.takeIf { it.filterType != "range" && it.filterValue.isNotEmpty() }
+                        search?.let { FilterOption(filter.name, it.filterKey, it.filterValue) }
+                    },
+                )
+            }
+            .filter { it.options.isNotEmpty() }
+            .toJsonElement()
+    }
+
     override fun getFilterList(data: JsonElement?): FilterList = FilterList(
-        Filter.Header("Character & Imprint must match DCUI's exact name, e.g. Batman"),
-        SortFilter(),
-        EraFilter(),
-        FormatFilter(),
-        CharacterFilter(),
-        ImprintFilter(),
+        buildList {
+            add(SortFilter())
+            data?.parseAs<List<FilterSection>>()?.forEach { add(BrowseFilter(it.name, it.options)) }
+            add(YearFromFilter())
+            add(YearToFilter())
+        },
     )
 
     private class SortOption(val name: String, val field: String, val direction: String)
@@ -412,17 +474,20 @@ abstract class DCUniverseInfinite :
         val selected: SortOption get() = SORTS[state]
     }
 
-    private class EraFilter : Filter.Select<String>("Era", ERAS.map { it.first }.toTypedArray()) {
-        val selectedValue: String get() = ERAS[state].second
+    private class BrowseFilter(
+        name: String,
+        private val options: List<FilterOption>,
+    ) : Filter.Select<String>(name, (listOf("All") + options.map { it.name }).toTypedArray()) {
+        val selected: FilterOption? get() = if (state == 0) null else options[state - 1]
     }
 
-    private class FormatFilter : Filter.Select<String>("Format", FORMATS.map { it.first }.toTypedArray()) {
-        val selectedValue: String get() = FORMATS[state].second
+    private open class YearFilter(name: String) : Filter.Select<String>(name, (listOf("Any") + YEARS.map(Int::toString)).toTypedArray()) {
+        val selectedYear: Int? get() = if (state == 0) null else YEARS[state - 1]
     }
 
-    private class CharacterFilter : Filter.Text("Character")
+    private class YearFromFilter : YearFilter("First released from")
 
-    private class ImprintFilter : Filter.Text("Imprint")
+    private class YearToFilter : YearFilter("First released to")
 
     // Helpers
 
@@ -458,26 +523,22 @@ abstract class DCUniverseInfinite :
         private val JPEG_MEDIA_TYPE = "image/jpeg".toMediaType()
         private val JSON_MEDIA_TYPE = "application/json;charset=UTF-8".toMediaType()
 
+        private const val BROWSE_SECTIONS_KEY = "browse_filter_sections"
+        private val BOOK_TYPES = listOf("issue", "volume", "omnibus")
+        private val BOOK_TYPE_LABELS = mapOf("issue" to "Issues", "volume" to "Volumes", "omnibus" to "Omnibus")
+        private const val TRENDING_KEY = "data_driven_tags"
+        private const val TRENDING_VALUE = "Trending"
+
+        private val SORT_RECENTLY_UPDATED = SortOption("Recently updated", "last_released", "desc")
+
         private val SORTS = listOf(
             SortOption("Newest", "first_released", "desc"),
+            SORT_RECENTLY_UPDATED,
             SortOption("Oldest", "first_released", "asc"),
             SortOption("Title A-Z", "title", "asc"),
             SortOption("Title Z-A", "title", "desc"),
         )
 
-        private val FORMATS = listOf(
-            "All" to "",
-            "DC GO! (vertical)" to "Vertical",
-        )
-
-        private val ERAS = listOf(
-            "All" to "",
-            "Golden Age" to "golden-age",
-            "Silver Age" to "silver-age",
-            "Bronze Age" to "bronze-age",
-            "Modern Age" to "modern-age",
-            "New 52" to "new-52",
-            "Rebirth" to "rebirth",
-        )
+        private val YEARS = (Calendar.getInstance().get(Calendar.YEAR) downTo 1935).toList()
     }
 }
