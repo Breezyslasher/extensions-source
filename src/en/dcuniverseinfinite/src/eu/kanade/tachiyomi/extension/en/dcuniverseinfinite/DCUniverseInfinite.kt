@@ -1,21 +1,33 @@
 package eu.kanade.tachiyomi.extension.en.dcuniverseinfinite
 
 import android.util.Base64
-import eu.kanade.tachiyomi.network.GET
-import eu.kanade.tachiyomi.network.POST
+import android.webkit.CookieManager
+import androidx.preference.EditTextPreference
+import androidx.preference.PreferenceScreen
+import androidx.preference.SwitchPreferenceCompat
+import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
 import eu.kanade.tachiyomi.source.model.MangasPage
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.online.HttpSource
+import keiyoushi.annotation.Source
+import keiyoushi.network.Fetch
+import keiyoushi.network.get
+import keiyoushi.network.post
+import keiyoushi.source.KeiSource
+import keiyoushi.source.SMangaUpdate
 import keiyoushi.utils.firstInstanceOrNull
+import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.tryParse
+import kotlinx.serialization.json.JsonElement
 import okhttp3.Headers
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
@@ -24,80 +36,158 @@ import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
 
-class DCUniverseInfinite : HttpSource() {
-
-    override val name = "DC Universe Infinite"
-    override val baseUrl = "https://www.dcuniverseinfinite.com"
-    override val lang = "en"
-    override val supportsLatest = true
+@Source
+abstract class DCUniverseInfinite :
+    KeiSource(),
+    ConfigurableSource {
 
     private val apiUrl = "$baseUrl/api"
+    private val apiHost by lazy { baseUrl.toHttpUrl().host }
 
-    private val dateFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.ROOT).apply {
-        timeZone = TimeZone.getTimeZone("UTC")
-    }
+    private val preferences by getPreferencesLazy()
+
     private val dateFormatDay = SimpleDateFormat("yyyy-MM-dd", Locale.ROOT).apply {
         timeZone = TimeZone.getTimeZone("UTC")
     }
 
-    override val client = network.cloudflareClient.newBuilder()
-        .addInterceptor { chain ->
-            val request = chain.request()
-            val response = chain.proceed(request)
-            if ((response.code == 401 || response.code == 403) &&
-                request.url.host == apiUrl.toHttpUrl().host &&
-                request.url.pathSegments.any { it == "rights" || it == "download" }
-            ) {
-                response.close()
-                throw IOException(LOGIN_MESSAGE)
-            }
-            response
-        }
-        .build()
+    override fun Headers.Builder.configureHeaders() = set("x-consumer-key", CONSUMER_KEY)
 
-    override fun headersBuilder(): Headers.Builder = super.headersBuilder()
-        .set("Referer", "$baseUrl/")
-        .set("Origin", baseUrl)
-        .set("x-consumer-key", CONSUMER_KEY)
+    override fun OkHttpClient.Builder.configureClient() = addInterceptor { chain ->
+        var request = chain.request()
+        if (request.url.host == apiHost) {
+            val token = sessionToken()
+            if (token.isNotEmpty()) {
+                val builder = request.newBuilder()
+                if (request.header("Authorization").isNullOrEmpty()) {
+                    builder.header("Authorization", "Token $token")
+                }
+                val existing = request.header("Cookie")
+                if (existing?.contains("session=") != true) {
+                    builder.header("Cookie", if (existing.isNullOrEmpty()) "session=$token" else "$existing; session=$token")
+                }
+                request = builder.build()
+            }
+        }
+        val response = chain.proceed(request)
+        if (response.code == 401 || response.code == 403) {
+            val path = request.url.encodedPath
+            if (request.url.host == apiHost && request.url.pathSegments.any { it == "rights" || it == "download" }) {
+                response.close()
+                throw IOException("${authErrorMessage()} [HTTP ${response.code} at $path; ${tokenState()}]")
+            }
+            if (request.url.host == READER_HOST) {
+                response.close()
+                throw IOException("Image blocked (HTTP ${response.code}). The signed image URL was rejected or expired.")
+            }
+        }
+        response
+    }
+
+    // Auth
+
+    // Prefer a manually pasted token; otherwise read the (HttpOnly) session cookie that
+    // WebView login stored. The native CookieManager can read HttpOnly cookies; only
+    // JavaScript is blocked from them.
+    private fun sessionToken(): String {
+        val pasted = preferences.getString(PREF_SESSION_COOKIE, "").orEmpty().trim()
+        return pasted.ifEmpty { webViewSessionCookie() }
+    }
+
+    private fun webViewSessionCookie(): String = try {
+        CookieManager.getInstance().getCookie(baseUrl).orEmpty()
+            .split(";")
+            .firstOrNull { it.trim().startsWith("session=") }
+            ?.substringAfter("session=")
+            ?.trim()
+            .orEmpty()
+    } catch (_: Exception) {
+        ""
+    }
+
+    private fun tokenState(): String {
+        val pasted = preferences.getString(PREF_SESSION_COOKIE, "").orEmpty().trim()
+        return when {
+            pasted.isNotEmpty() -> "using pasted session"
+            webViewSessionCookie().isNotEmpty() -> "using WebView session"
+            else -> "no session found"
+        }
+    }
+
+    private fun authErrorMessage(): String = if (sessionToken().isEmpty()) {
+        "Not logged in. Tap the WebView button on this source and sign in to " +
+            "dcuniverseinfinite.com, then reopen the chapter."
+    } else {
+        "Your session has expired. Open WebView, sign in again, then reopen the chapter " +
+            "(or paste a fresh 'session' cookie value in Settings)."
+    }
+
+    // The browser calls set_cookie before every rights check; it turns the auth
+    // token into a fresh HttpOnly session cookie.
+    private suspend fun refreshSessionCookie() {
+        runCatching {
+            client.post(
+                "$apiUrl/users/set_cookie?trans=en",
+                headers,
+                Fetch.XHR,
+                "".toRequestBody(),
+                ensureSuccess = false,
+            ).close()
+        }
+    }
+
+    override fun setupPreferenceScreen(screen: PreferenceScreen) {
+        EditTextPreference(screen.context).apply {
+            key = PREF_SESSION_COOKIE
+            title = "Session cookie (optional)"
+            summary = "Usually not needed — just log in with the WebView button. " +
+                "Only paste a 'session' cookie value here to override WebView login."
+            setDefaultValue("")
+            dialogTitle = "Session cookie value"
+        }.also(screen::addPreference)
+        SwitchPreferenceCompat(screen.context).apply {
+            key = PREF_HIDE_LOCKED
+            title = "Hide chapters you can't read"
+            summary = "Hide issues that need a subscription your account doesn't have. " +
+                "Checks each issue, so chapter lists load slower."
+            setDefaultValue(false)
+        }.also(screen::addPreference)
+    }
 
     // Popular
 
-    override fun popularMangaRequest(page: Int): Request =
-        searchRequest(page, null, "first_released", "desc")
-
-    override fun popularMangaParse(response: Response): MangasPage = parseSeriesList(response)
+    override suspend fun getPopularManga(page: Int): MangasPage = search(page, null, SORTS[0], FilterList())
 
     // Latest
 
-    override fun latestUpdatesRequest(page: Int): Request =
-        searchRequest(page, null, "first_released", "desc")
-
-    override fun latestUpdatesParse(response: Response): MangasPage = parseSeriesList(response)
+    override suspend fun getLatestUpdates(page: Int): MangasPage = search(page, null, SORTS[0], FilterList())
 
     // Search
 
-    override fun searchMangaRequest(page: Int, query: String, filters: FilterList): Request {
+    override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
         val sort = filters.firstInstanceOrNull<SortFilter>()?.selected ?: SORTS[0]
-        return searchRequest(page, query.ifBlank { null }, sort.field, sort.direction, filters)
+        return search(page, query.ifBlank { null }, sort, filters)
     }
 
-    override fun searchMangaParse(response: Response): MangasPage = parseSeriesList(response)
+    override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
+        val segments = url.pathSegments
+        val index = segments.indexOf("series")
+        if (index == -1 || segments.getOrNull(index - 1) != "comics") return null
+        val uuid = segments.getOrNull(index + 2) ?: return null
+        return fetchSeries(uuid).toSManga(emptyList())
+    }
 
-    private fun searchRequest(
-        page: Int,
-        query: String?,
-        sortField: String,
-        sortDirection: String,
-        filters: FilterList = FilterList(),
-    ): Request {
-        val seriesFilters = buildString {
-            append("{")
-            val era = filters.firstInstanceOrNull<EraFilter>()?.selectedValue
-            if (!era.isNullOrEmpty()) {
-                append(""""eras":${era.jsonStr()}""")
-            }
-            append("}")
+    private suspend fun search(page: Int, query: String?, sort: SortOption, filters: FilterList): MangasPage {
+        val filterEntries = buildList {
+            filters.firstInstanceOrNull<EraFilter>()?.selectedValue?.takeIf { it.isNotEmpty() }
+                ?.let { add(""""eras":${it.jsonStr()}""") }
+            filters.firstInstanceOrNull<FormatFilter>()?.selectedValue?.takeIf { it.isNotEmpty() }
+                ?.let { add(""""art_style_tags":${it.jsonStr()}""") }
+            filters.firstInstanceOrNull<CharacterFilter>()?.state?.trim()?.takeIf { it.isNotEmpty() }
+                ?.let { add(""""character_tags":${it.jsonStr()}""") }
+            filters.firstInstanceOrNull<ImprintFilter>()?.state?.trim()?.takeIf { it.isNotEmpty() }
+                ?.let { add(""""imprints":${it.jsonStr()}""") }
         }
+        val seriesFilters = "{" + filterEntries.joinToString(",") + "}"
         val body = buildString {
             append("{")
             append(""""page":$page,""")
@@ -107,87 +197,101 @@ class DCUniverseInfinite : HttpSource() {
                 append(""""q":${query.jsonStr()},""")
             }
             append(""""filters":{"comicseries":$seriesFilters},""")
-            append(""""sort_field":{"comicseries":${sortField.jsonStr()}},""")
-            append(""""sort_direction":{"comicseries":${sortDirection.jsonStr()}},""")
+            append(""""sort_field":{"comicseries":${sort.field.jsonStr()}},""")
+            append(""""sort_direction":{"comicseries":${sort.direction.jsonStr()}},""")
             append(""""apply_transform":true""")
             append("}")
         }
-        return POST(
+        val result = client.post(
             "$apiUrl/search_proxy/1/search",
             headers,
+            Fetch.XHR,
             body.toRequestBody(JSON_MEDIA_TYPE),
-        )
-    }
-
-    private fun parseSeriesList(response: Response): MangasPage {
-        val result = response.parseAs<SearchResponseDto>()
-        val mangas = result.items.map { it.toSManga() }
+        ).parseAs<SearchResponseDto>()
         val info = result.pageInfo
         val hasNextPage = (info?.current_page ?: 1) < (info?.num_pages ?: 1)
-        return MangasPage(mangas, hasNextPage)
+        return MangasPage(result.items.map { it.toSManga() }, hasNextPage)
     }
 
     private fun RecordDto.toSManga(): SManga = SManga.create().apply {
-        val s = slug ?: "comic"
-        setUrlWithoutDomain("/comics/series/$s/$uuid")
+        url = "/comics/series/${slug ?: "comic"}/$uuid"
         title = this@toSManga.title.orEmpty()
         description = this@toSManga.description
         thumbnail_url = base_asset_url?.let { "$it/box.jpg?w=600&auto=format,compress" }
     }
 
-    // Details
+    // Details & chapters
 
-    override fun mangaDetailsRequest(manga: SManga): Request {
-        val uuid = (baseUrl + manga.url).toHttpUrl().pathSegments.last()
-        return GET("$apiUrl/comics/1/series/$uuid/?trans=en", headers)
-    }
-
-    override fun getMangaUrl(manga: SManga): String = baseUrl + manga.url
-
-    override fun mangaDetailsParse(response: Response): SManga {
-        val series = response.parseAs<SeriesDto>()
-        return SManga.create().apply {
-            title = series.title
-            description = series.description
-            thumbnail_url = series.base_asset_url?.let { "$it/box.jpg?w=600&auto=format,compress" }
-            genre = series.tags
-                .filter { it.categories.none { c -> c.equals("Data Driven", true) } }
-                .joinToString { it.name }
-            author = series.tags.firstOrNull { it.categories.any { c -> c.equals("Creators", true) } }?.name
-            status = SManga.UNKNOWN
-            initialized = true
-        }
-    }
-
-    // Chapters
-
-    override fun chapterListRequest(manga: SManga): Request {
+    override suspend fun fetchMangaUpdate(
+        manga: SManga,
+        chapters: List<SChapter>,
+        fetchDetails: Boolean,
+        fetchChapters: Boolean,
+    ): SMangaUpdate {
         val seriesUuid = (baseUrl + manga.url).toHttpUrl().pathSegments.last()
-        return seriesBooksRequest(seriesUuid, 1)
+        // Series responses carry no creator info; it only exists per issue, so
+        // details need at least the first page of issues.
+        val books = if (fetchChapters) fetchAllBooks(seriesUuid) else fetchBooksPage(seriesUuid, 1).values
+        val details = if (fetchDetails) fetchSeries(seriesUuid).toSManga(books) else manga
+        val chapterList = if (fetchChapters) books.toSChapters() else chapters
+        return SMangaUpdate(details, chapterList)
     }
 
-    private fun seriesBooksRequest(seriesUuid: String, page: Int): Request =
-        GET("$apiUrl/comics/1/series/$seriesUuid/books/issue?page=$page&trans=en", headers)
+    private suspend fun fetchSeries(uuid: String): SeriesDto = client.get("$apiUrl/comics/1/series/$uuid/?trans=en", headers, Fetch.XHR).parseAs()
 
-    override fun chapterListParse(response: Response): List<SChapter> {
-        var result = response.parseAs<SeriesBooksDto>()
-        val segments = response.request.url.pathSegments
-        val seriesUuid = segments.getOrNull(segments.indexOf("series") + 1)
+    private suspend fun fetchBooksPage(seriesUuid: String, page: Int): SeriesBooksDto = client.get("$apiUrl/comics/1/series/$seriesUuid/books/issue?page=$page&trans=en", headers, Fetch.XHR).parseAs()
+
+    private suspend fun fetchAllBooks(seriesUuid: String): List<SeriesBookDto> {
+        var result = fetchBooksPage(seriesUuid, 1)
         val books = result.values.toMutableList()
         var page = 1
-        while (seriesUuid != null && page < result.num_pages) {
+        while (page < result.num_pages) {
             page++
-            result = client.newCall(seriesBooksRequest(seriesUuid, page)).execute()
-                .parseAs<SeriesBooksDto>()
+            result = fetchBooksPage(seriesUuid, page)
             if (result.values.isEmpty()) break
             books.addAll(result.values)
         }
-        return books.mapIndexed { index, book -> book.toSChapter(index) }.reversed()
+        return books
+    }
+
+    private fun SeriesDto.toSManga(books: List<SeriesBookDto>): SManga = SManga.create().apply {
+        url = "/comics/series/${slug ?: "comic"}/$uuid"
+        title = this@toSManga.title
+        description = this@toSManga.description
+        thumbnail_url = base_asset_url?.let { "$it/box.jpg?w=600&auto=format,compress" }
+        genre = tags
+            .filter { it.categories.none { c -> c.equals("Data Driven", true) } }
+            .map { it.name }
+            .plus(age_rating?.takeIf { it.isNotBlank() })
+            .filterNotNull()
+            .joinToString()
+        author = books.creatorNames { it.authors }
+        artist = books.creatorNames { it.pencillers }
+        status = SManga.UNKNOWN
+    }
+
+    private suspend fun List<SeriesBookDto>.toSChapters(): List<SChapter> {
+        val indexed = mapIndexed { index, book -> book to book.toSChapter(index) }
+        val visible = if (preferences.getBoolean(PREF_HIDE_LOCKED, false)) {
+            refreshSessionCookie()
+            indexed.filter { (book, _) -> canRead(book.uuid) }
+        } else {
+            indexed
+        }
+        return visible.map { it.second }.reversed()
+    }
+
+    private suspend fun canRead(bookUuid: String): Boolean = try {
+        val response = fetchRights(bookUuid)
+        val raw = response.use { it.body.string().trim() }
+        response.code == 200 &&
+            decodeJwtPayload(raw.removeSurrounding("\"")).parseAs<RightsDto>().rights.can_read
+    } catch (_: Exception) {
+        false
     }
 
     private fun SeriesBookDto.toSChapter(index: Int): SChapter = SChapter.create().apply {
-        val s = slug ?: "comic"
-        setUrlWithoutDomain("/comics/book/$s/$uuid")
+        url = "/comics/book/${slug ?: "comic"}/$uuid"
         name = title ?: issue_number?.let { "Issue #$it" } ?: "Issue"
         chapter_number = issue_number?.toFloatOrNull() ?: (index + 1).toFloat()
         date_upload = dateFormatDay.tryParse(publish_date ?: release_date)
@@ -197,72 +301,79 @@ class DCUniverseInfinite : HttpSource() {
 
     // Pages
 
-    override fun pageListRequest(chapter: SChapter): Request {
-        // The browser calls set_cookie on every page load before checking rights.
-        // It converts the stored auth token into a fresh HttpOnly session cookie,
-        // without which the rights endpoint returns user_guid=null and can_read=false.
-        runCatching {
-            client.newCall(
-                POST("$apiUrl/users/set_cookie?trans=en", headers, "".toRequestBody()),
-            ).execute().close()
-        }
-        val uuid = (baseUrl + chapter.url).toHttpUrl().pathSegments.last()
-        return GET("$apiUrl/5/1/rights/comic/$uuid?trans=en", headers)
-    }
+    private suspend fun fetchRights(bookUuid: String): Response = client.get("$apiUrl/5/1/rights/comic/$bookUuid?trans=en", headers, Fetch.XHR, ensureSuccess = false)
 
-    override fun pageListParse(response: Response): List<Page> {
-        val raw = response.body.string().trim()
+    override suspend fun getPageList(chapter: SChapter): List<Page> {
+        refreshSessionCookie()
+        val uuid = (baseUrl + chapter.url).toHttpUrl().pathSegments.last()
+        val response = fetchRights(uuid)
+        val raw = response.use { it.body.string().trim() }
         if (response.code != 200) {
-            throw IOException("Rights check failed (HTTP ${response.code}). Open WebView and sign in, then retry.")
+            throw IOException("Rights check failed (HTTP ${response.code}). Check your login in the source's Settings.")
         }
         val jwt = raw.removeSurrounding("\"")
         val rights = decodeJwtPayload(jwt).parseAs<RightsDto>()
         if (!rights.rights.can_read) {
-            val who = if (rights.user_guid.isNullOrBlank()) {
-                "You appear signed out to the server (no account detected). Open WebView, sign in, and let the page fully load before retrying."
+            val message = if (rights.user_guid.isNullOrBlank()) {
+                "${authErrorMessage()} [server sees you signed out; ${tokenState()}]"
             } else {
-                "Signed in, but this issue isn't readable on your account (it likely needs an active subscription)."
+                "This issue isn't readable on your account (it likely needs an active subscription)."
             }
-            throw IOException(who)
+            throw IOException(message)
         }
 
-        val pageHeaders = headersBuilder()
-            .set("x-auth-jwt", jwt)
-            .build()
+        val pageHeaders = headersBuilder().set("x-auth-jwt", jwt).build()
 
-        val pages = mutableListOf<Page>()
+        // Ask for the HD page list when the issue has one; fall back to SD.
+        val qualities = if (rights.rights.hd_available) listOf("HD", "SD") else listOf("SD")
+        var quality = qualities.first()
+        var manifest: DownloadDto? = null
+        for (q in qualities) {
+            val res = fetchDownload(1, q, pageHeaders)
+            if (res.isSuccessful) {
+                manifest = res.parseAs<DownloadDto>()
+                quality = q
+                break
+            }
+            res.close()
+        }
+        var current: DownloadDto = manifest ?: throw IOException("Could not load the page list for this issue.")
+
+        val images = mutableListOf<String>()
         var pageNum = 1
-        var numPages = 1
-        while (pageNum <= numPages) {
-            val request = GET(
-                "$apiUrl/comics/1/book/download/?page=$pageNum&quality=SD&trans=en",
-                pageHeaders,
-            )
-            val manifest = client.newCall(request).execute().parseAs<DownloadDto>()
-            numPages = manifest.num_pages
-            manifest.images.forEach { img ->
-                val url = img.thumbnail_url ?: return@forEach
-                pages.add(Page(pages.size, imageUrl = url))
-            }
+        while (true) {
+            current.images.mapNotNullTo(images) { it.thumbnail_url }
+            if (pageNum >= current.num_pages) break
             pageNum++
+            current = fetchDownload(pageNum, quality, pageHeaders).parseAs<DownloadDto>()
         }
-        return pages
+        if (images.isEmpty()) throw IOException("No pages found for this issue.")
+
+        return images.mapIndexed { i, url -> Page(i, imageUrl = url) }
     }
 
-    override fun imageRequest(page: Page): Request {
-        val imageHeaders = super.headersBuilder()
-            .set("Referer", "$baseUrl/")
-            .build()
-        return GET(page.imageUrl!!, imageHeaders)
-    }
+    private suspend fun fetchDownload(page: Int, quality: String, headers: Headers): Response = client.get(
+        "$apiUrl/comics/1/book/download/?page=$page&quality=$quality&trans=en",
+        headers,
+        Fetch.XHR,
+        ensureSuccess = false,
+    )
 
-    override fun imageUrlParse(response: Response): String = throw UnsupportedOperationException()
+    // The reader's image host doesn't need the API headers.
+    override fun getImageRequest(page: Page): Request = Request.Builder()
+        .url(page.imageUrl!!)
+        .header("Referer", "$baseUrl/")
+        .build()
 
     // Filters
 
-    override fun getFilterList(): FilterList = FilterList(
+    override fun getFilterList(data: JsonElement?): FilterList = FilterList(
+        Filter.Header("Character & Imprint must match DCUI's exact name, e.g. Batman"),
         SortFilter(),
         EraFilter(),
+        FormatFilter(),
+        CharacterFilter(),
+        ImprintFilter(),
     )
 
     private class SortOption(val name: String, val field: String, val direction: String)
@@ -275,7 +386,17 @@ class DCUniverseInfinite : HttpSource() {
         val selectedValue: String get() = ERAS[state].second
     }
 
+    private class FormatFilter : Filter.Select<String>("Format", FORMATS.map { it.first }.toTypedArray()) {
+        val selectedValue: String get() = FORMATS[state].second
+    }
+
+    private class CharacterFilter : Filter.Text("Character")
+
+    private class ImprintFilter : Filter.Text("Imprint")
+
     // Helpers
+
+    private fun List<SeriesBookDto>.creatorNames(select: (SeriesBookDto) -> List<CreatorDto>): String? = flatMap(select).mapNotNull { it.name }.distinct().take(5).joinToString().ifEmpty { null }
 
     private fun decodeJwtPayload(jwt: String): String {
         val payload = jwt.split(".").getOrNull(1)
@@ -298,25 +419,24 @@ class DCUniverseInfinite : HttpSource() {
         append('"')
     }
 
-    private fun okhttp3.RequestBody?.bodyString(): String {
-        this ?: return ""
-        val buffer = okio.Buffer()
-        writeTo(buffer)
-        return buffer.readUtf8()
-    }
-
     companion object {
         private const val CONSUMER_KEY = "DA59dtVXYLxajktV"
+        private const val READER_HOST = "reader.dcuniverseinfinite.com"
         private const val PER_PAGE = 20
+        private const val PREF_SESSION_COOKIE = "pref_session_cookie"
+        private const val PREF_HIDE_LOCKED = "pref_hide_locked"
         private val JSON_MEDIA_TYPE = "application/json;charset=UTF-8".toMediaType()
-        private const val LOGIN_MESSAGE =
-            "Log in via WebView with an active subscription to read this issue."
 
         private val SORTS = listOf(
             SortOption("Newest", "first_released", "desc"),
             SortOption("Oldest", "first_released", "asc"),
             SortOption("Title A-Z", "title", "asc"),
             SortOption("Title Z-A", "title", "desc"),
+        )
+
+        private val FORMATS = listOf(
+            "All" to "",
+            "DC GO! (vertical)" to "Vertical",
         )
 
         private val ERAS = listOf(
