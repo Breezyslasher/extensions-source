@@ -94,6 +94,9 @@ class RightsInfoDto(
 
 @Serializable
 class DownloadDto(
+    val uuid: String = "",
+    val job_id: String = "",
+    val format: String = "",
     val page: Int = 1,
     val num_pages: Int = 1,
     val images: List<DownloadImageDto> = emptyList(),
@@ -102,5 +105,5 @@ class DownloadDto(
 @Serializable
 class DownloadImageDto(
     val page_number: Int,
-    val thumbnail_url: String? = null,
+    val signed_url: String? = null,
 )

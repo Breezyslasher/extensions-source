@@ -26,15 +26,23 @@ import kotlinx.serialization.json.JsonElement
 import okhttp3.Headers
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import okhttp3.ResponseBody.Companion.asResponseBody
+import okio.buffer
+import okio.cipherSource
 import java.io.IOException
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
+import javax.crypto.Cipher
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 @Source
 abstract class DCUniverseInfinite :
@@ -81,6 +89,25 @@ abstract class DCUniverseInfinite :
             }
         }
         response
+    }.addInterceptor { decryptPage(it) }
+
+    // Page file layout: 8-byte size, 16-byte IV, then AES/CBC/NoPadding data keyed by
+    // SHA-256(bookUuid + pageNumber + jobId + format).
+    private fun decryptPage(chain: Interceptor.Chain): Response {
+        val request = chain.request()
+        val keyText = request.url.fragment
+        val response = chain.proceed(request)
+        if (keyText.isNullOrEmpty() || !response.isSuccessful) return response
+
+        val source = response.body.source()
+        source.skip(8)
+        val iv = source.readByteArray(16)
+        val key = MessageDigest.getInstance("SHA-256").digest(keyText.toByteArray())
+        val cipher = Cipher.getInstance("AES/CBC/NoPadding").apply {
+            init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(iv))
+        }
+        val body = source.cipherSource(cipher).buffer().asResponseBody(JPEG_MEDIA_TYPE)
+        return response.newBuilder().body(body).build()
     }
 
     // Auth
@@ -339,10 +366,13 @@ abstract class DCUniverseInfinite :
         }
         var current: DownloadDto = manifest ?: throw IOException("Could not load the page list for this issue.")
 
+        // The full page is AES-encrypted; the fragment carries the key material for decryptPage.
         val images = mutableListOf<String>()
         var pageNum = 1
         while (true) {
-            current.images.mapNotNullTo(images) { it.thumbnail_url }
+            current.images.mapNotNullTo(images) { img ->
+                img.signed_url?.let { "$it#${current.uuid}${img.page_number}${current.job_id}${current.format}" }
+            }
             if (pageNum >= current.num_pages) break
             pageNum++
             current = fetchDownload(pageNum, quality, pageHeaders).parseAs<DownloadDto>()
@@ -425,6 +455,7 @@ abstract class DCUniverseInfinite :
         private const val PER_PAGE = 20
         private const val PREF_SESSION_COOKIE = "pref_session_cookie"
         private const val PREF_HIDE_LOCKED = "pref_hide_locked"
+        private val JPEG_MEDIA_TYPE = "image/jpeg".toMediaType()
         private val JSON_MEDIA_TYPE = "application/json;charset=UTF-8".toMediaType()
 
         private val SORTS = listOf(
