@@ -21,6 +21,7 @@ import keiyoushi.source.SMangaUpdate
 import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
+import keiyoushi.utils.toJsonElement
 import keiyoushi.utils.tryParse
 import kotlinx.serialization.json.JsonElement
 import okhttp3.Headers
@@ -185,8 +186,8 @@ abstract class DCUniverseInfinite :
         trendingOnly: Boolean = false,
     ): MangasPage {
         val filterMap = linkedMapOf<String, String>()
-        filters.filterIsInstance<TagFilter>().forEach { filter ->
-            filter.selectedValue?.let { filterMap[filter.key] = it.jsonStr() }
+        filters.filterIsInstance<BrowseFilter>().forEach { filter ->
+            filter.selected?.let { filterMap[it.key] = it.value.jsonStr() }
         }
         if (trendingOnly) filterMap[TRENDING_KEY] = TRENDING_VALUE.jsonStr()
         val from = filters.firstInstanceOrNull<YearFromFilter>()?.selectedYear
@@ -379,17 +380,54 @@ abstract class DCUniverseInfinite :
 
     // Filters
 
+    override val supportsFilterFetching = true
+
+    // The site's /comics page embeds its browse filter config as escaped JSON.
+    override suspend fun fetchFilterData(): JsonElement {
+        val html = client.get("$baseUrl/comics", headers, Fetch.DOCUMENT).body.string()
+        val sections = mutableListOf<BrowseSectionDto>()
+        var i = html.indexOf(BROWSE_SECTIONS_KEY)
+        while (i != -1) {
+            val start = html.indexOf('[', i)
+            if (start == -1) break
+            var depth = 0
+            var end = start
+            while (end < html.length) {
+                when (html[end]) {
+                    '[' -> depth++
+                    ']' -> if (--depth == 0) break
+                }
+                end++
+            }
+            if (end >= html.length) break
+            val raw = html.substring(start, end + 1).replace("\\\"", "\"").replace("\\\\", "\\")
+            sections += raw.parseAs<List<BrowseSectionDto>>()
+            i = html.indexOf(BROWSE_SECTIONS_KEY, end)
+        }
+        return sections
+            .filter { it.documentType == "comicseries" }
+            .distinctBy { it.name }
+            .map { section ->
+                FilterSection(
+                    section.name,
+                    section.browseFilters.mapNotNull { filter ->
+                        // Date ranges have their own year filters.
+                        val search = filter.search.singleOrNull()?.takeIf { it.filterType != "range" && it.filterValue.isNotEmpty() }
+                        search?.let { FilterOption(filter.name, it.filterKey, it.filterValue) }
+                    },
+                )
+            }
+            .filter { it.options.isNotEmpty() }
+            .toJsonElement()
+    }
+
     override fun getFilterList(data: JsonElement?): FilterList = FilterList(
-        SortFilter(),
-        TagFilter("Era", "eras", ERAS),
-        TagFilter("Character", "character_tags", CHARACTERS.map { it to it }),
-        TagFilter("Imprint", "imprints", IMPRINTS),
-        TagFilter("Format", "art_style_tags", FORMATS),
-        TagFilter("Writer", "authors", WRITERS.map { it to it }),
-        TagFilter("Artist", "pencillers", ARTISTS.map { it to it }),
-        TagFilter("Trending", TRENDING_KEY, listOf("In the last month" to TRENDING_VALUE)),
-        YearFromFilter(),
-        YearToFilter(),
+        buildList {
+            add(SortFilter())
+            data?.parseAs<List<FilterSection>>()?.forEach { add(BrowseFilter(it.name, it.options)) }
+            add(YearFromFilter())
+            add(YearToFilter())
+        },
     )
 
     private class SortOption(val name: String, val field: String, val direction: String)
@@ -398,13 +436,11 @@ abstract class DCUniverseInfinite :
         val selected: SortOption get() = SORTS[state]
     }
 
-    /** A dropdown that maps to one search filter key; the first entry is "All" (no filter). */
-    private class TagFilter(
+    private class BrowseFilter(
         name: String,
-        val key: String,
-        private val options: List<Pair<String, String>>,
-    ) : Filter.Select<String>(name, (listOf("All") + options.map { it.first }).toTypedArray()) {
-        val selectedValue: String? get() = if (state == 0) null else options[state - 1].second
+        private val options: List<FilterOption>,
+    ) : Filter.Select<String>(name, (listOf("All") + options.map { it.name }).toTypedArray()) {
+        val selected: FilterOption? get() = if (state == 0) null else options[state - 1]
     }
 
     private open class YearFilter(name: String) : Filter.Select<String>(name, (listOf("Any") + YEARS.map(Int::toString)).toTypedArray()) {
@@ -448,6 +484,7 @@ abstract class DCUniverseInfinite :
         private const val PREF_HIDE_LOCKED = "pref_hide_locked"
         private val JSON_MEDIA_TYPE = "application/json;charset=UTF-8".toMediaType()
 
+        private const val BROWSE_SECTIONS_KEY = "browse_filter_sections"
         private const val TRENDING_KEY = "data_driven_tags"
         private const val TRENDING_VALUE = "Trending"
 
@@ -459,50 +496,6 @@ abstract class DCUniverseInfinite :
             SortOption("Oldest", "first_released", "asc"),
             SortOption("Title A-Z", "title", "asc"),
             SortOption("Title Z-A", "title", "desc"),
-        )
-
-        // Filter values below mirror the browse filters on the site's /comics page.
-        private val ERAS = listOf(
-            "Golden Age" to "golden-age",
-            "Silver Age" to "silver-age",
-            "Bronze Age" to "bronze-age",
-            "Modern Age" to "modern-age",
-            "New 52" to "new-52",
-            "Rebirth" to "rebirth",
-            "Infinite Frontier" to "infinite-frontier",
-            "Dawn of DC" to "dawn-of-dc",
-        )
-
-        private val CHARACTERS = listOf(
-            "Aquaman", "Batman", "Cyborg", "Flash", "Green Lantern", "Harley Quinn",
-            "Joker", "Robin", "Supergirl", "Superman", "Wonder Woman",
-        )
-
-        private val IMPRINTS = listOf(
-            "DC Comics" to "DC Comics",
-            "DC Black Label" to "DC Black Label",
-            "DC Vertigo" to "Vertigo",
-            "Mad Magazine" to "Mad Magazine",
-            "Young Animal" to "Young Animal",
-            "DC Finest" to "DC Finest",
-        )
-
-        private val FORMATS = listOf(
-            "DC GO! (vertical)" to "Vertical",
-            "DC Manga" to "Manga",
-        )
-
-        private val WRITERS = listOf(
-            "Brian Michael Bendis", "Dan Jurgens", "Devin Grayson", "Frank Miller", "Gail Simone",
-            "Garth Ennis", "Geoff Johns", "Grant Morrison", "Greg Rucka", "James Tynion IV",
-            "Judd Winnick", "Mark Waid", "Marguerite Bennett", "Marv Wolfman", "Scott Peterson",
-            "Scott Snyder", "Tom King", "Ty Templeton",
-        )
-
-        private val ARTISTS = listOf(
-            "Amanda Conner", "Becky Cloonan", "Darwyn Cooke", "Frank Quitely", "Greg Capullo",
-            "Ivan Reis", "Jill Thompson", "Jim Lee", "Joelle Jones", "Kelley Jones",
-            "Mike Parobeck", "Paul Pope", "Rick Burchett", "Tim Sale", "Tony Harris",
         )
 
         private val YEARS = (Calendar.getInstance().get(Calendar.YEAR) downTo 1935).toList()

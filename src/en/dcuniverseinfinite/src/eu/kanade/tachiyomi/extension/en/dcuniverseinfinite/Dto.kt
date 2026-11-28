@@ -1,5 +1,6 @@
 package eu.kanade.tachiyomi.extension.en.dcuniverseinfinite
 
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -103,4 +104,38 @@ class DownloadDto(
 class DownloadImageDto(
     val page_number: Int,
     val thumbnail_url: String? = null,
+)
+
+@Serializable
+class BrowseSectionDto(
+    val name: String,
+    @SerialName("document_type") val documentType: String? = null,
+    @SerialName("browse_filters") val browseFilters: List<BrowseFilterDto> = emptyList(),
+)
+
+@Serializable
+class BrowseFilterDto(
+    val name: String,
+    val search: List<BrowseSearchDto> = emptyList(),
+)
+
+@Serializable
+class BrowseSearchDto(
+    @SerialName("filter_key") val filterKey: String,
+    @SerialName("filter_value") val filterValue: String = "",
+    @SerialName("filter_type") val filterType: String? = null,
+)
+
+/** Browse filters as cached by the filter fetching. */
+@Serializable
+class FilterSection(
+    val name: String,
+    val options: List<FilterOption>,
+)
+
+@Serializable
+class FilterOption(
+    val name: String,
+    val key: String,
+    val value: String,
 )
