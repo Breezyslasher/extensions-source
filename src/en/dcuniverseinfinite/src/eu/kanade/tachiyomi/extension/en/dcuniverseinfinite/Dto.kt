@@ -48,6 +48,7 @@ class SeriesDto(
     val age_rating: String? = null,
     val base_asset_url: String? = null,
     val tags: List<TagDto> = emptyList(),
+    val num_books: Map<String, Int> = emptyMap(),
 )
 
 @Serializable
