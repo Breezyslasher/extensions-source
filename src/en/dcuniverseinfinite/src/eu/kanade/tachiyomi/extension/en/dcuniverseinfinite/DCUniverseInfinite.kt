@@ -269,25 +269,31 @@ abstract class DCUniverseInfinite :
         fetchChapters: Boolean,
     ): SMangaUpdate {
         val seriesUuid = (baseUrl + manga.url).toHttpUrl().pathSegments.last()
-        // Series responses carry no creator info; it only exists per issue, so
-        // details need at least the first page of issues.
-        val books = if (fetchChapters) fetchAllBooks(seriesUuid) else fetchBooksPage(seriesUuid, 1).values
-        val details = if (fetchDetails) fetchSeries(seriesUuid).toSManga(books) else manga
-        val chapterList = if (fetchChapters) books.toSChapters() else chapters
+        val series = fetchSeries(seriesUuid)
+        // Series have separate book lists per type (issues, volumes, omnibus editions).
+        val types = series.num_books.keys.ifEmpty { setOf("issue") }.sortedBy { BOOK_TYPES.indexOf(it).takeIf { i -> i >= 0 } ?: BOOK_TYPES.size }
+        val booksByType = if (fetchChapters) {
+            types.associateWith { fetchAllBooks(seriesUuid, it) }
+        } else {
+            // Creator info only exists per book, so details need at least one page of books.
+            types.firstOrNull()?.let { mapOf(it to fetchBooksPage(seriesUuid, it, 1).values) }.orEmpty()
+        }
+        val details = if (fetchDetails) series.toSManga(booksByType.values.flatten()) else manga
+        val chapterList = if (fetchChapters) booksByType.flatMap { (type, books) -> books.toSChapters(type) } else chapters
         return SMangaUpdate(details, chapterList)
     }
 
     private suspend fun fetchSeries(uuid: String): SeriesDto = client.get("$apiUrl/comics/1/series/$uuid/?trans=en", headers, Fetch.XHR).parseAs()
 
-    private suspend fun fetchBooksPage(seriesUuid: String, page: Int): SeriesBooksDto = client.get("$apiUrl/comics/1/series/$seriesUuid/books/issue?page=$page&trans=en", headers, Fetch.XHR).parseAs()
+    private suspend fun fetchBooksPage(seriesUuid: String, type: String, page: Int): SeriesBooksDto = client.get("$apiUrl/comics/1/series/$seriesUuid/books/$type?page=$page&trans=en", headers, Fetch.XHR).parseAs()
 
-    private suspend fun fetchAllBooks(seriesUuid: String): List<SeriesBookDto> {
-        var result = fetchBooksPage(seriesUuid, 1)
+    private suspend fun fetchAllBooks(seriesUuid: String, type: String): List<SeriesBookDto> {
+        var result = fetchBooksPage(seriesUuid, type, 1)
         val books = result.values.toMutableList()
         var page = 1
         while (page < result.num_pages) {
             page++
-            result = fetchBooksPage(seriesUuid, page)
+            result = fetchBooksPage(seriesUuid, type, page)
             if (result.values.isEmpty()) break
             books.addAll(result.values)
         }
@@ -310,8 +316,8 @@ abstract class DCUniverseInfinite :
         status = SManga.UNKNOWN
     }
 
-    private suspend fun List<SeriesBookDto>.toSChapters(): List<SChapter> {
-        val indexed = mapIndexed { index, book -> book to book.toSChapter(index) }
+    private suspend fun List<SeriesBookDto>.toSChapters(type: String): List<SChapter> {
+        val indexed = mapIndexed { index, book -> book to book.toSChapter(index, type) }
         val visible = if (preferences.getBoolean(PREF_HIDE_LOCKED, false)) {
             refreshSessionCookie()
             indexed.filter { (book, _) -> canRead(book.uuid) }
@@ -330,10 +336,12 @@ abstract class DCUniverseInfinite :
         false
     }
 
-    private fun SeriesBookDto.toSChapter(index: Int): SChapter = SChapter.create().apply {
+    private fun SeriesBookDto.toSChapter(index: Int, type: String): SChapter = SChapter.create().apply {
         url = "/comics/book/${slug ?: "comic"}/$uuid"
         name = title ?: issue_number?.let { "Issue #$it" } ?: "Issue"
-        chapter_number = issue_number?.toFloatOrNull() ?: (index + 1).toFloat()
+        // Collected editions have no issue number; -1 marks the number as unknown.
+        chapter_number = if (type == "issue") issue_number?.toFloatOrNull() ?: (index + 1).toFloat() else -1f
+        scanlator = BOOK_TYPE_LABELS[type] ?: type.replaceFirstChar { it.uppercase() }
         date_upload = dateFormatDay.tryParse(publish_date ?: release_date)
     }
 
@@ -516,6 +524,8 @@ abstract class DCUniverseInfinite :
         private val JSON_MEDIA_TYPE = "application/json;charset=UTF-8".toMediaType()
 
         private const val BROWSE_SECTIONS_KEY = "browse_filter_sections"
+        private val BOOK_TYPES = listOf("issue", "volume", "omnibus")
+        private val BOOK_TYPE_LABELS = mapOf("issue" to "Issues", "volume" to "Volumes", "omnibus" to "Omnibus")
         private const val TRENDING_KEY = "data_driven_tags"
         private const val TRENDING_VALUE = "Trending"
 
