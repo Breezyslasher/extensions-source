@@ -22,8 +22,10 @@ import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.toJsonElement
+import keiyoushi.utils.toJsonRequestBody
 import keiyoushi.utils.tryParse
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.Headers
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -212,44 +214,34 @@ abstract class DCUniverseInfinite :
         filters: FilterList,
         trendingOnly: Boolean = false,
     ): MangasPage {
-        val filterMap = linkedMapOf<String, String>()
+        val seriesFilters = linkedMapOf<String, JsonElement>()
         filters.filterIsInstance<BrowseFilter>().forEach { filter ->
-            filter.selected?.let { filterMap[it.key] = it.value.jsonStr() }
+            filter.selected?.let { seriesFilters[it.key] = JsonPrimitive(it.value) }
         }
-        if (trendingOnly) filterMap[TRENDING_KEY] = TRENDING_VALUE.jsonStr()
+        if (trendingOnly) seriesFilters[TRENDING_KEY] = JsonPrimitive(TRENDING_VALUE)
         val from = filters.firstInstanceOrNull<YearFromFilter>()?.selectedYear
         val to = filters.firstInstanceOrNull<YearToFilter>()?.selectedYear
         if (from != null || to != null) {
-            filterMap["first_released"] = buildList {
-                add(""""type":"range"""")
-                from?.let { add(""""from":"$it-01-01"""") }
-                to?.let { add(""""to":"$it-12-31"""") }
-            }.joinToString(",", "{", "}")
+            seriesFilters["first_released"] = DateRangeDto("range", from?.let { "$it-01-01" }, to?.let { "$it-12-31" }).toJsonElement()
         }
-        val filterEntries = filterMap.map { (key, value) -> "${key.jsonStr()}:$value" }
-        val seriesFilters = "{" + filterEntries.joinToString(",") + "}"
-        val body = buildString {
-            append("{")
-            append(""""page":$page,""")
-            append(""""per_page":$PER_PAGE,""")
-            append(""""document_types":["comicseries"],""")
-            if (!query.isNullOrBlank()) {
-                append(""""q":${query.jsonStr()},""")
-            }
-            append(""""filters":{"comicseries":$seriesFilters},""")
-            append(""""sort_field":{"comicseries":${sort.field.jsonStr()}},""")
-            append(""""sort_direction":{"comicseries":${sort.direction.jsonStr()}},""")
-            append(""""apply_transform":true""")
-            append("}")
-        }
+        val body = SearchRequestDto(
+            page = page,
+            perPage = PER_PAGE,
+            documentTypes = listOf(DOC_TYPE),
+            q = query?.takeIf { it.isNotBlank() },
+            filters = mapOf(DOC_TYPE to seriesFilters),
+            sortField = mapOf(DOC_TYPE to sort.field),
+            sortDirection = mapOf(DOC_TYPE to sort.direction),
+            applyTransform = true,
+        )
         val result = client.post(
             "$apiUrl/search_proxy/1/search",
             headers,
             Fetch.XHR,
-            body.toRequestBody(JSON_MEDIA_TYPE),
+            body.toJsonRequestBody(),
         ).parseAs<SearchResponseDto>()
         val info = result.pageInfo
-        val hasNextPage = (info?.current_page ?: 1) < (info?.num_pages ?: 1)
+        val hasNextPage = (info?.currentPage ?: 1) < (info?.numPages ?: 1)
         return MangasPage(result.items.map { it.toSManga() }, hasNextPage)
     }
 
@@ -257,7 +249,7 @@ abstract class DCUniverseInfinite :
         url = "/comics/series/${slug ?: "comic"}/$uuid"
         title = this@toSManga.title.orEmpty()
         description = this@toSManga.description
-        thumbnail_url = base_asset_url?.let { "$it/box.jpg?w=600&auto=format,compress" }
+        thumbnail_url = baseAssetUrl?.let { "$it/box.jpg?w=600&auto=format,compress" }
     }
 
     // Details & chapters
@@ -271,7 +263,7 @@ abstract class DCUniverseInfinite :
         val seriesUuid = (baseUrl + manga.url).toHttpUrl().pathSegments.last()
         val series = fetchSeries(seriesUuid)
         // Series have separate book lists per type (issues, volumes, omnibus editions).
-        val types = series.num_books.keys.ifEmpty { setOf("issue") }.sortedBy { BOOK_TYPES.indexOf(it).takeIf { i -> i >= 0 } ?: BOOK_TYPES.size }
+        val types = series.numBooks.keys.ifEmpty { setOf("issue") }.sortedBy { BOOK_TYPES.indexOf(it).takeIf { i -> i >= 0 } ?: BOOK_TYPES.size }
         val booksByType = if (fetchChapters) {
             types.associateWith { fetchAllBooks(seriesUuid, it) }
         } else {
@@ -291,7 +283,7 @@ abstract class DCUniverseInfinite :
         var result = fetchBooksPage(seriesUuid, type, 1)
         val books = result.values.toMutableList()
         var page = 1
-        while (page < result.num_pages) {
+        while (page < result.numPages) {
             page++
             result = fetchBooksPage(seriesUuid, type, page)
             if (result.values.isEmpty()) break
@@ -304,11 +296,11 @@ abstract class DCUniverseInfinite :
         url = "/comics/series/${slug ?: "comic"}/$uuid"
         title = this@toSManga.title
         description = this@toSManga.description
-        thumbnail_url = base_asset_url?.let { "$it/box.jpg?w=600&auto=format,compress" }
+        thumbnail_url = baseAssetUrl?.let { "$it/box.jpg?w=600&auto=format,compress" }
         genre = tags
             .filter { it.categories.none { c -> c.equals("Data Driven", true) } }
             .map { it.name }
-            .plus(age_rating?.takeIf { it.isNotBlank() })
+            .plus(ageRating?.takeIf { it.isNotBlank() })
             .filterNotNull()
             .joinToString()
         author = books.creatorNames { it.authors }
@@ -329,20 +321,23 @@ abstract class DCUniverseInfinite :
 
     private suspend fun canRead(bookUuid: String): Boolean = try {
         val response = fetchRights(bookUuid)
-        val raw = response.use { it.body.string().trim() }
-        response.code == 200 &&
-            decodeJwtPayload(raw.removeSurrounding("\"")).parseAs<RightsDto>().rights.can_read
+        if (response.code == 200) {
+            decodeJwtPayload(response.parseAs<String>()).parseAs<RightsDto>().rights.canRead
+        } else {
+            response.close()
+            false
+        }
     } catch (_: Exception) {
         false
     }
 
     private fun SeriesBookDto.toSChapter(index: Int, type: String): SChapter = SChapter.create().apply {
         url = "/comics/book/${slug ?: "comic"}/$uuid"
-        name = title ?: issue_number?.let { "Issue #$it" } ?: "Issue"
+        name = title ?: issueNumber?.let { "Issue #$it" } ?: "Issue"
         // Collected editions have no issue number; -1 marks the number as unknown.
-        chapter_number = if (type == "issue") issue_number?.toFloatOrNull() ?: (index + 1).toFloat() else -1f
+        chapter_number = if (type == "issue") issueNumber?.toFloatOrNull() ?: (index + 1).toFloat() else -1f
         scanlator = BOOK_TYPE_LABELS[type] ?: type.replaceFirstChar { it.uppercase() }
-        date_upload = dateFormatDay.tryParse(publish_date ?: release_date)
+        date_upload = dateFormatDay.tryParse(publishDate ?: releaseDate)
     }
 
     override fun getChapterUrl(chapter: SChapter): String = "$baseUrl${chapter.url}/c/reader"
@@ -355,14 +350,14 @@ abstract class DCUniverseInfinite :
         refreshSessionCookie()
         val uuid = (baseUrl + chapter.url).toHttpUrl().pathSegments.last()
         val response = fetchRights(uuid)
-        val raw = response.use { it.body.string().trim() }
         if (response.code != 200) {
+            response.close()
             throw IOException("Rights check failed (HTTP ${response.code}). Check your login in the source's Settings.")
         }
-        val jwt = raw.removeSurrounding("\"")
+        val jwt = response.parseAs<String>()
         val rights = decodeJwtPayload(jwt).parseAs<RightsDto>()
-        if (!rights.rights.can_read) {
-            val message = if (rights.user_guid.isNullOrBlank()) {
+        if (!rights.rights.canRead) {
+            val message = if (rights.userGuid.isNullOrBlank()) {
                 "${authErrorMessage()} [server sees you signed out; ${tokenState()}]"
             } else {
                 "This issue isn't readable on your account (it likely needs an active subscription)."
@@ -373,7 +368,7 @@ abstract class DCUniverseInfinite :
         val pageHeaders = headersBuilder().set("x-auth-jwt", jwt).build()
 
         // Ask for the HD page list when the issue has one; fall back to SD.
-        val qualities = if (rights.rights.hd_available) listOf("HD", "SD") else listOf("SD")
+        val qualities = if (rights.rights.hdAvailable) listOf("HD", "SD") else listOf("SD")
         var quality = qualities.first()
         var manifest: DownloadDto? = null
         for (q in qualities) {
@@ -392,9 +387,9 @@ abstract class DCUniverseInfinite :
         var pageNum = 1
         while (true) {
             current.images.mapNotNullTo(images) { img ->
-                img.signed_url?.let { "$it#${current.uuid}${img.page_number}${current.job_id}${current.format}" }
+                img.signedUrl?.let { "$it#${current.uuid}${img.pageNumber}${current.jobId}${current.format}" }
             }
-            if (pageNum >= current.num_pages) break
+            if (pageNum >= current.numPages) break
             pageNum++
             current = fetchDownload(pageNum, quality, pageHeaders).parseAs<DownloadDto>()
         }
@@ -443,7 +438,7 @@ abstract class DCUniverseInfinite :
             i = html.indexOf(BROWSE_SECTIONS_KEY, end)
         }
         return sections
-            .filter { it.documentType == "comicseries" }
+            .filter { it.documentType == DOC_TYPE }
             .distinctBy { it.name }
             .map { section ->
                 FilterSection(
@@ -499,21 +494,6 @@ abstract class DCUniverseInfinite :
         return String(Base64.decode(payload, Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP))
     }
 
-    private fun String.jsonStr(): String = buildString {
-        append('"')
-        this@jsonStr.forEach { c ->
-            when (c) {
-                '"' -> append("\\\"")
-                '\\' -> append("\\\\")
-                '\n' -> append("\\n")
-                '\r' -> append("\\r")
-                '\t' -> append("\\t")
-                else -> append(c)
-            }
-        }
-        append('"')
-    }
-
     companion object {
         private const val CONSUMER_KEY = "DA59dtVXYLxajktV"
         private const val READER_HOST = "reader.dcuniverseinfinite.com"
@@ -521,8 +501,8 @@ abstract class DCUniverseInfinite :
         private const val PREF_SESSION_COOKIE = "pref_session_cookie"
         private const val PREF_HIDE_LOCKED = "pref_hide_locked"
         private val JPEG_MEDIA_TYPE = "image/jpeg".toMediaType()
-        private val JSON_MEDIA_TYPE = "application/json;charset=UTF-8".toMediaType()
 
+        private const val DOC_TYPE = "comicseries"
         private const val BROWSE_SECTIONS_KEY = "browse_filter_sections"
         private val BOOK_TYPES = listOf("issue", "volume", "omnibus")
         private val BOOK_TYPE_LABELS = mapOf("issue" to "Issues", "volume" to "Volumes", "omnibus" to "Omnibus")

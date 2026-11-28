@@ -2,12 +2,31 @@ package eu.kanade.tachiyomi.extension.en.dcuniverseinfinite
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonElement
+
+@Serializable
+class SearchRequestDto(
+    val page: Int,
+    @SerialName("per_page") val perPage: Int,
+    @SerialName("document_types") val documentTypes: List<String>,
+    val q: String? = null,
+    val filters: Map<String, Map<String, JsonElement>>,
+    @SerialName("sort_field") val sortField: Map<String, String>,
+    @SerialName("sort_direction") val sortDirection: Map<String, String>,
+    @SerialName("apply_transform") val applyTransform: Boolean,
+)
+
+@Serializable
+class DateRangeDto(
+    val type: String,
+    val from: String? = null,
+    val to: String? = null,
+)
 
 @Serializable
 class SearchResponseDto(
-    val record_count: Int = 0,
-    val records: Map<String, List<RecordDto>> = emptyMap(),
-    val info: Map<String, SearchInfoDto> = emptyMap(),
+    private val records: Map<String, List<RecordDto>> = emptyMap(),
+    private val info: Map<String, SearchInfoDto> = emptyMap(),
 ) {
     val items: List<RecordDto>
         get() = records.values.firstOrNull().orEmpty()
@@ -18,10 +37,8 @@ class SearchResponseDto(
 
 @Serializable
 class SearchInfoDto(
-    val current_page: Int = 1,
-    val num_pages: Int = 1,
-    val per_page: Int = 20,
-    val total_result_count: Int = 0,
+    @SerialName("current_page") val currentPage: Int = 1,
+    @SerialName("num_pages") val numPages: Int = 1,
 )
 
 @Serializable
@@ -30,13 +47,7 @@ class RecordDto(
     val title: String? = null,
     val slug: String? = null,
     val description: String? = null,
-    val base_asset_url: String? = null,
-    val series_uuid: String? = null,
-    val series_title: String? = null,
-    val series_slug: String? = null,
-    val issue_number: String? = null,
-    val first_released: String? = null,
-    val pages: Int? = null,
+    @SerialName("base_asset_url") val baseAssetUrl: String? = null,
 )
 
 @Serializable
@@ -45,10 +56,10 @@ class SeriesDto(
     val title: String,
     val slug: String? = null,
     val description: String? = null,
-    val age_rating: String? = null,
-    val base_asset_url: String? = null,
+    @SerialName("age_rating") val ageRating: String? = null,
+    @SerialName("base_asset_url") val baseAssetUrl: String? = null,
     val tags: List<TagDto> = emptyList(),
-    val num_books: Map<String, Int> = emptyMap(),
+    @SerialName("num_books") val numBooks: Map<String, Int> = emptyMap(),
 )
 
 @Serializable
@@ -59,9 +70,7 @@ class TagDto(
 
 @Serializable
 class SeriesBooksDto(
-    val page: Int = 1,
-    val num_pages: Int = 1,
-    val total: Int = 0,
+    @SerialName("num_pages") val numPages: Int = 1,
     val values: List<SeriesBookDto> = emptyList(),
 )
 
@@ -70,9 +79,9 @@ class SeriesBookDto(
     val uuid: String,
     val slug: String? = null,
     val title: String? = null,
-    val issue_number: String? = null,
-    val publish_date: String? = null,
-    val release_date: String? = null,
+    @SerialName("issue_number") val issueNumber: String? = null,
+    @SerialName("publish_date") val publishDate: String? = null,
+    @SerialName("release_date") val releaseDate: String? = null,
     val authors: List<CreatorDto> = emptyList(),
     val pencillers: List<CreatorDto> = emptyList(),
 )
@@ -85,29 +94,28 @@ class CreatorDto(
 @Serializable
 class RightsDto(
     val rights: RightsInfoDto = RightsInfoDto(),
-    val user_guid: String? = null,
+    @SerialName("user_guid") val userGuid: String? = null,
 )
 
 @Serializable
 class RightsInfoDto(
-    val can_read: Boolean = false,
-    val hd_available: Boolean = false,
+    @SerialName("can_read") val canRead: Boolean = false,
+    @SerialName("hd_available") val hdAvailable: Boolean = false,
 )
 
 @Serializable
 class DownloadDto(
-    val uuid: String = "",
-    val job_id: String = "",
-    val format: String = "",
-    val page: Int = 1,
-    val num_pages: Int = 1,
+    val uuid: String,
+    @SerialName("job_id") val jobId: String,
+    val format: String,
+    @SerialName("num_pages") val numPages: Int = 1,
     val images: List<DownloadImageDto> = emptyList(),
 )
 
 @Serializable
 class DownloadImageDto(
-    val page_number: Int,
-    val signed_url: String? = null,
+    @SerialName("page_number") val pageNumber: Int,
+    @SerialName("signed_url") val signedUrl: String? = null,
 )
 
 @Serializable
