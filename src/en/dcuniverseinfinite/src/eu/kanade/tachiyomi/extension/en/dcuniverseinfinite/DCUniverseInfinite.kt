@@ -33,6 +33,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import java.io.IOException
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Locale
 import java.util.TimeZone
 
@@ -155,11 +156,11 @@ abstract class DCUniverseInfinite :
 
     // Popular
 
-    override suspend fun getPopularManga(page: Int): MangasPage = search(page, null, SORTS[0], FilterList())
+    override suspend fun getPopularManga(page: Int): MangasPage = search(page, null, SORT_RECENTLY_UPDATED, FilterList(), trendingOnly = true)
 
     // Latest
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage = search(page, null, SORTS[0], FilterList())
+    override suspend fun getLatestUpdates(page: Int): MangasPage = search(page, null, SORT_RECENTLY_UPDATED, FilterList())
 
     // Search
 
@@ -176,17 +177,28 @@ abstract class DCUniverseInfinite :
         return fetchSeries(uuid).toSManga(emptyList())
     }
 
-    private suspend fun search(page: Int, query: String?, sort: SortOption, filters: FilterList): MangasPage {
-        val filterEntries = buildList {
-            filters.firstInstanceOrNull<EraFilter>()?.selectedValue?.takeIf { it.isNotEmpty() }
-                ?.let { add(""""eras":${it.jsonStr()}""") }
-            filters.firstInstanceOrNull<FormatFilter>()?.selectedValue?.takeIf { it.isNotEmpty() }
-                ?.let { add(""""art_style_tags":${it.jsonStr()}""") }
-            filters.firstInstanceOrNull<CharacterFilter>()?.state?.trim()?.takeIf { it.isNotEmpty() }
-                ?.let { add(""""character_tags":${it.jsonStr()}""") }
-            filters.firstInstanceOrNull<ImprintFilter>()?.state?.trim()?.takeIf { it.isNotEmpty() }
-                ?.let { add(""""imprints":${it.jsonStr()}""") }
+    private suspend fun search(
+        page: Int,
+        query: String?,
+        sort: SortOption,
+        filters: FilterList,
+        trendingOnly: Boolean = false,
+    ): MangasPage {
+        val filterMap = linkedMapOf<String, String>()
+        filters.filterIsInstance<TagFilter>().forEach { filter ->
+            filter.selectedValue?.let { filterMap[filter.key] = it.jsonStr() }
         }
+        if (trendingOnly) filterMap[TRENDING_KEY] = TRENDING_VALUE.jsonStr()
+        val from = filters.firstInstanceOrNull<YearFromFilter>()?.selectedYear
+        val to = filters.firstInstanceOrNull<YearToFilter>()?.selectedYear
+        if (from != null || to != null) {
+            filterMap["first_released"] = buildList {
+                add(""""type":"range"""")
+                from?.let { add(""""from":"$it-01-01"""") }
+                to?.let { add(""""to":"$it-12-31"""") }
+            }.joinToString(",", "{", "}")
+        }
+        val filterEntries = filterMap.map { (key, value) -> "${key.jsonStr()}:$value" }
         val seriesFilters = "{" + filterEntries.joinToString(",") + "}"
         val body = buildString {
             append("{")
@@ -368,12 +380,16 @@ abstract class DCUniverseInfinite :
     // Filters
 
     override fun getFilterList(data: JsonElement?): FilterList = FilterList(
-        Filter.Header("Character & Imprint must match DCUI's exact name, e.g. Batman"),
         SortFilter(),
-        EraFilter(),
-        FormatFilter(),
-        CharacterFilter(),
-        ImprintFilter(),
+        TagFilter("Era", "eras", ERAS),
+        TagFilter("Character", "character_tags", CHARACTERS.map { it to it }),
+        TagFilter("Imprint", "imprints", IMPRINTS),
+        TagFilter("Format", "art_style_tags", FORMATS),
+        TagFilter("Writer", "authors", WRITERS.map { it to it }),
+        TagFilter("Artist", "pencillers", ARTISTS.map { it to it }),
+        TagFilter("Trending", TRENDING_KEY, listOf("In the last month" to TRENDING_VALUE)),
+        YearFromFilter(),
+        YearToFilter(),
     )
 
     private class SortOption(val name: String, val field: String, val direction: String)
@@ -382,17 +398,22 @@ abstract class DCUniverseInfinite :
         val selected: SortOption get() = SORTS[state]
     }
 
-    private class EraFilter : Filter.Select<String>("Era", ERAS.map { it.first }.toTypedArray()) {
-        val selectedValue: String get() = ERAS[state].second
+    /** A dropdown that maps to one search filter key; the first entry is "All" (no filter). */
+    private class TagFilter(
+        name: String,
+        val key: String,
+        private val options: List<Pair<String, String>>,
+    ) : Filter.Select<String>(name, (listOf("All") + options.map { it.first }).toTypedArray()) {
+        val selectedValue: String? get() = if (state == 0) null else options[state - 1].second
     }
 
-    private class FormatFilter : Filter.Select<String>("Format", FORMATS.map { it.first }.toTypedArray()) {
-        val selectedValue: String get() = FORMATS[state].second
+    private open class YearFilter(name: String) : Filter.Select<String>(name, (listOf("Any") + YEARS.map(Int::toString)).toTypedArray()) {
+        val selectedYear: Int? get() = if (state == 0) null else YEARS[state - 1]
     }
 
-    private class CharacterFilter : Filter.Text("Character")
+    private class YearFromFilter : YearFilter("First released from")
 
-    private class ImprintFilter : Filter.Text("Imprint")
+    private class YearToFilter : YearFilter("First released to")
 
     // Helpers
 
@@ -427,26 +448,63 @@ abstract class DCUniverseInfinite :
         private const val PREF_HIDE_LOCKED = "pref_hide_locked"
         private val JSON_MEDIA_TYPE = "application/json;charset=UTF-8".toMediaType()
 
+        private const val TRENDING_KEY = "data_driven_tags"
+        private const val TRENDING_VALUE = "Trending"
+
+        private val SORT_RECENTLY_UPDATED = SortOption("Recently updated", "last_released", "desc")
+
         private val SORTS = listOf(
             SortOption("Newest", "first_released", "desc"),
+            SORT_RECENTLY_UPDATED,
             SortOption("Oldest", "first_released", "asc"),
             SortOption("Title A-Z", "title", "asc"),
             SortOption("Title Z-A", "title", "desc"),
         )
 
-        private val FORMATS = listOf(
-            "All" to "",
-            "DC GO! (vertical)" to "Vertical",
-        )
-
+        // Filter values below mirror the browse filters on the site's /comics page.
         private val ERAS = listOf(
-            "All" to "",
             "Golden Age" to "golden-age",
             "Silver Age" to "silver-age",
             "Bronze Age" to "bronze-age",
             "Modern Age" to "modern-age",
             "New 52" to "new-52",
             "Rebirth" to "rebirth",
+            "Infinite Frontier" to "infinite-frontier",
+            "Dawn of DC" to "dawn-of-dc",
         )
+
+        private val CHARACTERS = listOf(
+            "Aquaman", "Batman", "Cyborg", "Flash", "Green Lantern", "Harley Quinn",
+            "Joker", "Robin", "Supergirl", "Superman", "Wonder Woman",
+        )
+
+        private val IMPRINTS = listOf(
+            "DC Comics" to "DC Comics",
+            "DC Black Label" to "DC Black Label",
+            "DC Vertigo" to "Vertigo",
+            "Mad Magazine" to "Mad Magazine",
+            "Young Animal" to "Young Animal",
+            "DC Finest" to "DC Finest",
+        )
+
+        private val FORMATS = listOf(
+            "DC GO! (vertical)" to "Vertical",
+            "DC Manga" to "Manga",
+        )
+
+        private val WRITERS = listOf(
+            "Brian Michael Bendis", "Dan Jurgens", "Devin Grayson", "Frank Miller", "Gail Simone",
+            "Garth Ennis", "Geoff Johns", "Grant Morrison", "Greg Rucka", "James Tynion IV",
+            "Judd Winnick", "Mark Waid", "Marguerite Bennett", "Marv Wolfman", "Scott Peterson",
+            "Scott Snyder", "Tom King", "Ty Templeton",
+        )
+
+        private val ARTISTS = listOf(
+            "Amanda Conner", "Becky Cloonan", "Darwyn Cooke", "Frank Quitely", "Greg Capullo",
+            "Ivan Reis", "Jill Thompson", "Jim Lee", "Joelle Jones", "Kelley Jones",
+            "Mike Parobeck", "Paul Pope", "Rick Burchett", "Tim Sale", "Tony Harris",
+        )
+
+        private val YEARS = (Calendar.getInstance().get(Calendar.YEAR) downTo 1935).toList()
     }
 }
