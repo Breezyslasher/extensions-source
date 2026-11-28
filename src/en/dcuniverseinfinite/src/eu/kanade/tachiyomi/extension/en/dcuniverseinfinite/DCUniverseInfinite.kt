@@ -1,5 +1,6 @@
 package eu.kanade.tachiyomi.extension.en.dcuniverseinfinite
 
+import android.text.InputType
 import android.util.Base64
 import android.webkit.CookieManager
 import androidx.preference.EditTextPreference
@@ -26,6 +27,7 @@ import keiyoushi.utils.toJsonRequestBody
 import keiyoushi.utils.tryParse
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
+import okhttp3.FormBody
 import okhttp3.Headers
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -66,7 +68,7 @@ abstract class DCUniverseInfinite :
 
     override fun OkHttpClient.Builder.configureClient() = addInterceptor { chain ->
         var request = chain.request()
-        if (request.url.host == apiHost) {
+        if (request.url.host == apiHost && request.url.encodedPath != LOGIN_PATH) {
             val token = sessionToken()
             if (token.isNotEmpty()) {
                 val builder = request.newBuilder()
@@ -83,7 +85,7 @@ abstract class DCUniverseInfinite :
         val response = chain.proceed(request)
         if (response.code == 401 || response.code == 403) {
             val path = request.url.encodedPath
-            if (request.url.host == apiHost && request.url.pathSegments.any { it == "rights" || it == "download" }) {
+            if (request.url.host == apiHost && request.url.pathSegments.contains("download")) {
                 response.close()
                 throw IOException("${authErrorMessage()} [HTTP ${response.code} at $path; ${tokenState()}]")
             }
@@ -116,12 +118,45 @@ abstract class DCUniverseInfinite :
 
     // Auth
 
-    // Prefer a manually pasted token; otherwise read the (HttpOnly) session cookie that
-    // WebView login stored. The native CookieManager can read HttpOnly cookies; only
-    // JavaScript is blocked from them.
+    private val username get() = preferences.getString(PREF_USERNAME, "").orEmpty().trim()
+    private val password get() = preferences.getString(PREF_PASSWORD, "").orEmpty()
+    private val hasCredentials get() = username.isNotEmpty() && password.isNotEmpty()
+
+    // Order: pasted cookie, token from username/password login, then the (HttpOnly) session
+    // cookie WebView login stored, which the native CookieManager can still read.
     private fun sessionToken(): String {
         val pasted = preferences.getString(PREF_SESSION_COOKIE, "").orEmpty().trim()
-        return pasted.ifEmpty { webViewSessionCookie() }
+        if (pasted.isNotEmpty()) return pasted
+        val loginToken = preferences.getString(PREF_LOGIN_TOKEN, "").orEmpty()
+        return loginToken.ifEmpty { webViewSessionCookie() }
+    }
+
+    private suspend fun ensureLoggedIn(forceRefresh: Boolean = false) {
+        if (!hasCredentials || preferences.getString(PREF_SESSION_COOKIE, "").orEmpty().isNotBlank()) return
+        if (!forceRefresh && preferences.getString(PREF_LOGIN_TOKEN, "").orEmpty().isNotEmpty()) return
+        preferences.edit().remove(PREF_LOGIN_TOKEN).apply()
+
+        // Same call the Android app makes. The app first runs an Arkose captcha and sends its
+        // token as arkose_session; it is sent empty here.
+        val body = FormBody.Builder()
+            .add(if ('@' in username) "email" else "username", username)
+            .add("password", password)
+            .add("arkose_session", "")
+            .build()
+        val response = client.post("$baseUrl$LOGIN_PATH?trans=en", headers, Fetch.XHR, body, ensureSuccess = false)
+        if (!response.isSuccessful) {
+            val code = response.code
+            val error = runCatching { response.parseAs<ErrorResponseDto>().errors.firstOrNull() }.getOrNull()
+            response.close()
+            val reason = when (error?.code) {
+                "INVALID_LOGIN" -> "wrong username/email or password"
+                "INVALID_LOGIN_LOCKED" -> "account locked after too many attempts, try again later"
+                else -> error?.message ?: error?.code ?: "HTTP $code"
+            }
+            throw IOException("DC Universe Infinite login failed: $reason")
+        }
+        val token = response.parseAs<LoginResponseDto>().result.sessionId
+        preferences.edit().putString(PREF_LOGIN_TOKEN, token).apply()
     }
 
     private fun webViewSessionCookie(): String = try {
@@ -139,17 +174,18 @@ abstract class DCUniverseInfinite :
         val pasted = preferences.getString(PREF_SESSION_COOKIE, "").orEmpty().trim()
         return when {
             pasted.isNotEmpty() -> "using pasted session"
+            preferences.getString(PREF_LOGIN_TOKEN, "").orEmpty().isNotEmpty() -> "using username/password login"
             webViewSessionCookie().isNotEmpty() -> "using WebView session"
             else -> "no session found"
         }
     }
 
     private fun authErrorMessage(): String = if (sessionToken().isEmpty()) {
-        "Not logged in. Tap the WebView button on this source and sign in to " +
-            "dcuniverseinfinite.com, then reopen the chapter."
+        "Not logged in. Enter your username/email and password in this source's Settings, " +
+            "then reopen the chapter."
     } else {
-        "Your session has expired. Open WebView, sign in again, then reopen the chapter " +
-            "(or paste a fresh 'session' cookie value in Settings)."
+        "Your session has expired. Check your username/email and password in Settings, " +
+            "then reopen the chapter."
     }
 
     // The browser calls set_cookie before every rights check; it turns the auth
@@ -166,12 +202,40 @@ abstract class DCUniverseInfinite :
         }
     }
 
+    private fun clearLoginToken(): Boolean {
+        preferences.edit().remove(PREF_LOGIN_TOKEN).apply()
+        return true
+    }
+
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
+        EditTextPreference(screen.context).apply {
+            key = PREF_USERNAME
+            title = "Username or email"
+            summary = username.ifEmpty { "Your DC Universe Infinite account" }
+            setDefaultValue("")
+            setOnPreferenceChangeListener { preference, newValue ->
+                preference.summary = (newValue as String).trim().ifEmpty { "Your DC Universe Infinite account" }
+                clearLoginToken()
+            }
+        }.also(screen::addPreference)
+        EditTextPreference(screen.context).apply {
+            key = PREF_PASSWORD
+            title = "Password"
+            summary = if (password.isEmpty()) "Not set" else "●".repeat(8)
+            setDefaultValue("")
+            setOnBindEditTextListener {
+                it.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            }
+            setOnPreferenceChangeListener { preference, newValue ->
+                preference.summary = if ((newValue as String).isEmpty()) "Not set" else "●".repeat(8)
+                clearLoginToken()
+            }
+        }.also(screen::addPreference)
         EditTextPreference(screen.context).apply {
             key = PREF_SESSION_COOKIE
             title = "Session cookie (optional)"
-            summary = "Usually not needed — just log in with the WebView button. " +
-                "Only paste a 'session' cookie value here to override WebView login."
+            summary = "Usually not needed — use username and password above. " +
+                "Pasting a 'session' cookie value here overrides them."
             setDefaultValue("")
             dialogTitle = "Session cookie value"
         }.also(screen::addPreference)
@@ -311,6 +375,7 @@ abstract class DCUniverseInfinite :
     private suspend fun List<SeriesBookDto>.toSChapters(type: String): List<SChapter> {
         val indexed = mapIndexed { index, book -> book to book.toSChapter(index, type) }
         val visible = if (preferences.getBoolean(PREF_HIDE_LOCKED, false)) {
+            ensureLoggedIn()
             refreshSessionCookie()
             indexed.filter { (book, _) -> canRead(book.uuid) }
         } else {
@@ -346,16 +411,30 @@ abstract class DCUniverseInfinite :
 
     private suspend fun fetchRights(bookUuid: String): Response = client.get("$apiUrl/5/1/rights/comic/$bookUuid?trans=en", headers, Fetch.XHR, ensureSuccess = false)
 
-    override suspend fun getPageList(chapter: SChapter): List<Page> {
+    private suspend fun fetchRightsJwt(bookUuid: String): String? {
         refreshSessionCookie()
-        val uuid = (baseUrl + chapter.url).toHttpUrl().pathSegments.last()
-        val response = fetchRights(uuid)
+        val response = fetchRights(bookUuid)
         if (response.code != 200) {
             response.close()
-            throw IOException("Rights check failed (HTTP ${response.code}). Check your login in the source's Settings.")
+            return null
         }
-        val jwt = response.parseAs<String>()
-        val rights = decodeJwtPayload(jwt).parseAs<RightsDto>()
+        return response.parseAs<String>()
+    }
+
+    override suspend fun getPageList(chapter: SChapter): List<Page> {
+        ensureLoggedIn()
+        val uuid = (baseUrl + chapter.url).toHttpUrl().pathSegments.last()
+        var jwt = fetchRightsJwt(uuid)
+        var rights = jwt?.let { decodeJwtPayload(it).parseAs<RightsDto>() }
+        // A stored login token may have expired; log in again once.
+        if (hasCredentials && rights?.userGuid.isNullOrBlank()) {
+            ensureLoggedIn(forceRefresh = true)
+            jwt = fetchRightsJwt(uuid)
+            rights = jwt?.let { decodeJwtPayload(it).parseAs<RightsDto>() }
+        }
+        if (jwt == null || rights == null) {
+            throw IOException("Rights check failed. ${authErrorMessage()} [${tokenState()}]")
+        }
         if (!rights.rights.canRead) {
             val message = if (rights.userGuid.isNullOrBlank()) {
                 "${authErrorMessage()} [server sees you signed out; ${tokenState()}]"
@@ -499,6 +578,10 @@ abstract class DCUniverseInfinite :
         private const val READER_HOST = "reader.dcuniverseinfinite.com"
         private const val PER_PAGE = 20
         private const val PREF_SESSION_COOKIE = "pref_session_cookie"
+        private const val PREF_USERNAME = "pref_username"
+        private const val PREF_PASSWORD = "pref_password"
+        private const val PREF_LOGIN_TOKEN = "pref_login_token"
+        private const val LOGIN_PATH = "/api/users/login"
         private const val PREF_HIDE_LOCKED = "pref_hide_locked"
         private val JPEG_MEDIA_TYPE = "image/jpeg".toMediaType()
 

@@ -151,3 +151,15 @@ class FilterOption(
     val key: String,
     val value: String,
 )
+
+@Serializable
+class LoginResponseDto(val result: LoginResultDto)
+
+@Serializable
+class LoginResultDto(@SerialName("session_id") val sessionId: String)
+
+@Serializable
+class ErrorResponseDto(val errors: List<ErrorDto> = emptyList())
+
+@Serializable
+class ErrorDto(val code: String? = null, val message: String? = null)
