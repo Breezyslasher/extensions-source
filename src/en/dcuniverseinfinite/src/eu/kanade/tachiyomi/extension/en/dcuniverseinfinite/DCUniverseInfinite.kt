@@ -266,7 +266,7 @@ abstract class DCUniverseInfinite : KeiSource() {
         val pageHeaders = headersBuilder().set("x-auth-jwt", jwt).build()
 
         // Ask for the HD page list when the issue has one; fall back to SD.
-        val hd = if (rights.rights.hdAvailable) fetchDownload(1, "HD", pageHeaders, ensureSuccess = false) else null
+        val hd = if (rights.rights.hdAvailable == true) fetchDownload(1, "HD", pageHeaders, ensureSuccess = false) else null
         if (hd != null && !hd.isSuccessful) hd.close()
         val hdPage = hd?.takeIf { it.isSuccessful }
         val quality = if (hdPage != null) "HD" else "SD"

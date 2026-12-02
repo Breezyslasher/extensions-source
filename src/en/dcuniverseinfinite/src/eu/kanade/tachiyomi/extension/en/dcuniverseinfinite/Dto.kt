@@ -100,7 +100,7 @@ class RightsDto(
 @Serializable
 class RightsInfoDto(
     @SerialName("can_read") val canRead: Boolean,
-    @SerialName("hd_available") val hdAvailable: Boolean,
+    @SerialName("hd_available") val hdAvailable: Boolean? = null,
 )
 
 @Serializable
