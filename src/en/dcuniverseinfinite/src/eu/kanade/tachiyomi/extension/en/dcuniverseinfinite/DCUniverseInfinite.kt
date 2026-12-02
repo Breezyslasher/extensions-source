@@ -189,7 +189,8 @@ abstract class DCUniverseInfinite : KeiSource() {
             types.firstOrNull()?.let { mapOf(it to fetchBooksPage(seriesUuid, it, 1).values) }.orEmpty()
         }
         val details = series.toSManga(booksByType.values.flatten())
-        val chapterList = if (fetchChapters) booksByType.flatMap { (type, books) -> books.toSChapters(type) } else chapters
+        // Collected editions go above the issues; at the bottom the reader treats them as the oldest books, so Resume opened them first.
+        val chapterList = if (fetchChapters) types.reversed().flatMap { booksByType.getValue(it).toSChapters(it) } else chapters
         return SMangaUpdate(details, chapterList)
     }
 
