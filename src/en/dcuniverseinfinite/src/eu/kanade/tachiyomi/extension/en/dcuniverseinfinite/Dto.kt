@@ -84,6 +84,7 @@ class SeriesBookDto(
     @SerialName("release_date") val releaseDate: String? = null,
     val authors: List<CreatorDto>,
     val pencillers: List<CreatorDto>,
+    @SerialName("exclusive_to_plans") val exclusiveToPlans: List<String>? = null,
 )
 
 @Serializable
