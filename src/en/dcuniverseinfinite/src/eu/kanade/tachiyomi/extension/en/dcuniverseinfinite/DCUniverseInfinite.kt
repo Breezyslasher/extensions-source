@@ -241,7 +241,9 @@ abstract class DCUniverseInfinite : KeiSource() {
         name = title ?: issueNumber?.let { "Issue #$it" } ?: "Issue"
         // Collected editions and issues without a numeric issue number (e.g. annuals) get -1, which marks the number as unknown.
         chapter_number = issueNumber?.takeIf { type == "issue" }?.let { ISSUE_NUMBER_REGEX.find(it)?.value?.toFloat() } ?: -1f
-        scanlator = BOOK_TYPE_LABELS[type] ?: type.replaceFirstChar { it.uppercase() }
+        val typeLabel = BOOK_TYPE_LABELS[type] ?: type.replaceFirstChar { it.uppercase() }
+        // The app shows an ULTRA badge for books exclusive to a plan; the book stays listed for Ultra subscribers.
+        scanlator = if (exclusiveToPlans.isNullOrEmpty()) typeLabel else "$typeLabel · Ultra"
         date_upload = dateFormat.tryParseDate((publishDate ?: releaseDate)?.take(10), ZoneOffset.UTC)
     }
 
