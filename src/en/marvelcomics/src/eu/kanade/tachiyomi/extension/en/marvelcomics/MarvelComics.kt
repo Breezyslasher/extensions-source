@@ -76,12 +76,15 @@ abstract class MarvelComics : KeiSource() {
         ""
     }
 
-    private fun authToken(cookies: String): String? = cookies.split(";")
-        .map { it.trim() }
-        .firstOrNull { it.startsWith("D-Comics-Token=") }
-        ?.substringAfter("=")
-        ?.let { URLDecoder.decode(it, "UTF-8") }
-        ?.takeIf { it.isNotEmpty() }
+    // The site stores the login JWT in a "d-comics-auth-token" cookie and resends it as the
+    // D-Comics-Token header. Match that name first, then fall back to any JWT-shaped cookie value.
+    private fun authToken(cookies: String): String? {
+        val pairs = cookies.split(";")
+            .mapNotNull { it.trim().split("=", limit = 2).takeIf { p -> p.size == 2 } }
+            .map { (k, v) -> k to URLDecoder.decode(v, "UTF-8") }
+        return pairs.firstOrNull { it.first.equals("d-comics-auth-token", ignoreCase = true) }?.second
+            ?: pairs.map { it.second }.firstOrNull { JWT_REGEX.matches(it) }
+    }
 
     // Popular (alphabetical catalog) & Latest (newest first)
 
@@ -235,6 +238,7 @@ abstract class MarvelComics : KeiSource() {
         private const val CONCURRENCY = 8
         private const val PREF_DEVICE_ID = "pref_device_id"
         private val ISSUE_NUMBER_REGEX = Regex("""\d+(\.\d+)?""")
+        private val JWT_REGEX = Regex("""eyJ[\w-]+\.[\w-]+\.[\w-]+""")
 
         private val SORTS = listOf(
             "A-Z" to "A_TO_Z",
