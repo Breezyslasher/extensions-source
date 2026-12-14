@@ -20,6 +20,8 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Interceptor
@@ -211,7 +213,7 @@ abstract class MarvelComics : KeiSource() {
         }
         return coroutineScope {
             items.chunked(CONCURRENCY).flatMap { chunk ->
-                chunk.map { item -> async { fetchIssue(item.issueId).toSChapter(item.accessState) } }.awaitAll()
+                chunk.map { item -> async { fetchIssue(item.issueId).toSChapter(item) } }.awaitAll()
             }
         }.reversed()
     }
@@ -236,14 +238,27 @@ abstract class MarvelComics : KeiSource() {
         }
     }
 
-    private fun IssueDto.toSChapter(access: String?): SChapter = SChapter.create().apply {
+    // `state` is the account's entry from me/issues; the issue detail itself carries no access info.
+    private fun IssueDto.toSChapter(state: IssueDto): SChapter = SChapter.create().apply {
         url = issueId.toString()
         val label = title?.takeIf { it.isNotBlank() } ?: issueNumber?.let { "#$it" } ?: "Issue #$issueId"
-        // Anything but READABLE (NOT_SUBSCRIBED, UPGRADE_REQUIRED, RELEASE_GAP) can't be opened.
-        name = if (access != null && access != "READABLE") "🔒 $label" else label
+        val lock = state.lockReason()
+        name = if (lock != null) "🔒 $label" else label
+        scanlator = lock
         // -2 marks the number unknown so the app doesn't read a chapter number from the title.
         chapterNumber = issueNumber?.let { ISSUE_NUMBER_REGEX.find(it)?.value?.toFloatOrNull() } ?: -2f
         dateUpload = dateFormat.tryParseDate(publicationDate)
+    }
+
+    // RELEASE_GAP issues are out in print but reach the subscription later; Marvel sends when they unlock.
+    private fun IssueDto.lockReason(): String? = when (accessState) {
+        null, "READABLE" -> null
+        "RELEASE_GAP" -> accessibleDate?.contentOrNull?.substringBefore('T')?.let { "Unlocks $it" }
+            ?: dayCountdown?.intOrNull?.let { "Unlocks in $it day${if (it == 1) "" else "s"}" }
+            ?: "Not on your plan yet"
+        "UPGRADE_REQUIRED" -> "Needs a higher plan"
+        "NOT_SUBSCRIBED" -> "Subscription required"
+        else -> "Locked"
     }
 
     override fun getMangaUrl(manga: SManga): String = "$baseUrl/series/${manga.url}"

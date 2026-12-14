@@ -1,6 +1,7 @@
 package eu.kanade.tachiyomi.extension.en.marvelcomics
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonPrimitive
 
 @Serializable
 class SeriesListResponse(
@@ -55,6 +56,9 @@ class IssueDto(
     val title: String? = null,
     val publicationDate: String? = null,
     val accessState: String? = null,
+    // Shape not observed yet (needs a RELEASE_GAP issue on a logged-in account), so read loosely.
+    val accessibleDate: JsonPrimitive? = null,
+    val dayCountdown: JsonPrimitive? = null,
 )
 
 @Serializable
