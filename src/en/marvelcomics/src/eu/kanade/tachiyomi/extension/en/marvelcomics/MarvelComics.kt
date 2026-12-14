@@ -89,13 +89,21 @@ abstract class MarvelComics : KeiSource() {
 
     override suspend fun getLatestMangaList(page: Int): MangasPage = browse(page, "NEWEST_FIRST")
 
+    // Browse is cursor-paged (offset is ignored), so the cursor for each page is cached as pages are walked.
+    private val browseCursors = HashMap<String, HashMap<Int, String>>()
+
     private suspend fun browse(page: Int, sort: String): MangasPage {
+        val cursors = browseCursors.getOrPut(sort) { HashMap() }
+        if (page == 1) cursors.clear()
+        val cursorParam = cursors[page]?.let { "&cursor=$it" }.orEmpty()
         val result = client.get(
-            "$apiUrl/explore/categories/series?sort=$sort&offset=${(page - 1) * LIMIT}&limit=$LIMIT",
+            "$apiUrl/explore/categories/series?sort=$sort&limit=$LIMIT$cursorParam",
             headers,
             Fetch.XHR,
         ).parseAs<SeriesListResponse>().data ?: throw IOException("Could not load series.")
-        return MangasPage(result.series.map { it.toSManga() }, result.hasNext)
+        val hasNext = result.hasNext && result.cursor != null
+        if (hasNext) cursors[page + 1] = result.cursor!!
+        return MangasPage(result.series.map { it.toSManga() }, hasNext)
     }
 
     // Search

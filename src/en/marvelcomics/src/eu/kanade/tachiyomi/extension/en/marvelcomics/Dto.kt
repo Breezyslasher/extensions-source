@@ -11,6 +11,7 @@ class SeriesListResponse(
 class SeriesListData(
     val series: List<SeriesItemDto> = emptyList(),
     val hasNext: Boolean = false,
+    val cursor: String? = null,
 )
 
 @Serializable
