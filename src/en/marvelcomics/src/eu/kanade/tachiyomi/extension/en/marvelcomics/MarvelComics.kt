@@ -201,8 +201,8 @@ abstract class MarvelComics : KeiSource() {
     private fun IssueDto.toSChapter(access: String?): SChapter = SChapter.create().apply {
         url = issueId.toString()
         val label = title?.takeIf { it.isNotBlank() } ?: issueNumber?.let { "#$it" } ?: "Issue #$issueId"
-        // Mark issues the account can't open (e.g. NOT_SUBSCRIBED).
-        name = if (access == "NOT_SUBSCRIBED") "🔒 $label" else label
+        // Anything but READABLE (NOT_SUBSCRIBED, UPGRADE_REQUIRED, RELEASE_GAP) can't be opened.
+        name = if (access != null && access != "READABLE") "🔒 $label" else label
         // -2 marks the number unknown so the app doesn't read a chapter number from the title.
         chapterNumber = issueNumber?.let { ISSUE_NUMBER_REGEX.find(it)?.value?.toFloatOrNull() } ?: -2f
         dateUpload = dateFormat.tryParseDate(publicationDate)
