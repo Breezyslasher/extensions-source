@@ -116,7 +116,8 @@ abstract class MarvelComics : KeiSource() {
             headers,
             Fetch.XHR,
         ).parseAs<SeriesListResponse>().data ?: throw IOException("Search failed.")
-        return MangasPage(result.series.map { it.toSManga() }, result.hasNext)
+        // The API keeps hasNext=true past the last result, so stop on the first empty page.
+        return MangasPage(result.series.map { it.toSManga() }, result.hasNext && result.series.isNotEmpty())
     }
 
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
@@ -199,7 +200,7 @@ abstract class MarvelComics : KeiSource() {
 
     private fun IssueDto.toSChapter(access: String?): SChapter = SChapter.create().apply {
         url = issueId.toString()
-        val label = listOfNotNull(issueNumber, title).joinToString(" ").ifBlank { "Issue #$issueId" }
+        val label = title?.takeIf { it.isNotBlank() } ?: issueNumber?.let { "#$it" } ?: "Issue #$issueId"
         // Mark issues the account can't open (e.g. NOT_SUBSCRIBED).
         name = if (access == "NOT_SUBSCRIBED") "🔒 $label" else label
         // -2 marks the number unknown so the app doesn't read a chapter number from the title.
