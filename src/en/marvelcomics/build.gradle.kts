@@ -18,5 +18,8 @@ keiyoushi {
     deeplink {
         path("/series/..*")
         path("/issues/..*")
+        path("/reading-guides/..*")
+        path("/characters/..*")
+        path("/creators/..*")
     }
 }

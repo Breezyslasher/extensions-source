@@ -2,6 +2,23 @@ package eu.kanade.tachiyomi.extension.en.marvelcomics
 
 import eu.kanade.tachiyomi.source.model.Filter
 
+// What an entry is. Series keep plain numeric urls so existing library entries stay valid.
+enum class Kind(val label: String, val path: String, val prefix: String) {
+    SERIES("Series", "series", ""),
+    GUIDE("Reading guides", "reading-guides", "guide/"),
+    CHARACTER("Characters", "characters", "character/"),
+    CREATOR("Creators", "creators", "creator/"),
+    ;
+
+    companion object {
+        fun of(url: String): Kind = entries.firstOrNull { it.prefix.isNotEmpty() && url.startsWith(it.prefix) } ?: SERIES
+    }
+}
+
+class KindFilter : Filter.Select<String>("Browse", Kind.entries.map { it.label }.toTypedArray()) {
+    val selected: Kind get() = Kind.entries[state]
+}
+
 class SortFilter : Filter.Select<String>("Sort by", SORTS.map { it.first }.toTypedArray()) {
     val selected: String get() = SORTS[state].second
 }

@@ -1,6 +1,7 @@
 package eu.kanade.tachiyomi.extension.en.marvelcomics
 
 import android.webkit.CookieManager
+import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
@@ -90,46 +91,48 @@ abstract class MarvelComics : KeiSource() {
 
     // Popular (alphabetical catalog) & Latest (newest first)
 
-    override suspend fun getPopularMangaList(page: Int): MangasPage = browse(page, "A_TO_Z", emptyMap())
+    override suspend fun getPopularMangaList(page: Int): MangasPage = browse(page, Kind.SERIES, "A_TO_Z", emptyMap())
 
-    override suspend fun getLatestMangaList(page: Int): MangasPage = browse(page, "NEWEST_FIRST", emptyMap())
+    override suspend fun getLatestMangaList(page: Int): MangasPage = browse(page, Kind.SERIES, "NEWEST_FIRST", emptyMap())
 
-    // Browse is cursor-paged (offset is ignored), so the cursor for each page is cached per sort and filter set.
+    // Browse is cursor-paged (offset is ignored), so the cursor for each page is cached per kind, sort and filter set.
     private val browseCursors = HashMap<String, HashMap<Int, String>>()
 
-    private suspend fun browse(page: Int, sort: String, params: Map<String, String>): MangasPage {
-        val cursors = browseCursors.getOrPut("$sort $params") { HashMap() }
+    private suspend fun browse(page: Int, kind: Kind, sort: String?, params: Map<String, String>): MangasPage {
+        val cursors = browseCursors.getOrPut("${kind.path} $sort $params") { HashMap() }
         if (page == 1) cursors.clear()
-        val url = "$apiUrl/explore/categories/series".toHttpUrl().newBuilder()
-            .addQueryParameter("sort", sort)
+        val url = "$apiUrl/explore/categories/${kind.path}".toHttpUrl().newBuilder()
+            .apply { sort?.let { addQueryParameter("sort", it) } }
             .addQueryParameter("limit", LIMIT.toString())
             .apply { params.forEach { (k, v) -> addQueryParameter(k, v) } }
             .apply { cursors[page]?.let { addQueryParameter("cursor", it) } }
             .build()
-        val result = client.get(url, headers, Fetch.XHR).parseAs<SeriesListResponse>().data
-            ?: throw IOException("Could not load series.")
+        val result = client.get(url, headers, Fetch.XHR).parseAs<ExploreResponse>().data
+            ?: throw IOException("Could not load ${kind.label.lowercase()}.")
         val hasNext = result.hasNext && result.cursor != null
         if (hasNext) cursors[page + 1] = result.cursor!!
-        return MangasPage(result.series.map { it.toSManga() }, hasNext)
+        return MangasPage(result.toSMangas(), hasNext)
     }
 
     // Search
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
-        val sort = filters.firstInstanceOrNull<SortFilter>()?.selected ?: SORTS[0].second
-        val params = filterParams(filters)
-        if (query.isBlank()) return browse(page, sort, params)
-        val url = "$apiUrl/explore/search/series".toHttpUrl().newBuilder()
+        val kind = filters.firstInstanceOrNull<KindFilter>()?.selected ?: Kind.SERIES
+        // Sort, brand, creator and year only exist for series on the site.
+        val sort = if (kind == Kind.SERIES) filters.firstInstanceOrNull<SortFilter>()?.selected ?: SORTS[0].second else null
+        val params = if (kind == Kind.SERIES) filterParams(filters) else emptyMap()
+        if (query.isBlank()) return browse(page, kind, sort, params)
+        val url = "$apiUrl/explore/search/${kind.path}".toHttpUrl().newBuilder()
             .addQueryParameter("query", query)
-            .addQueryParameter("sort", sort)
+            .apply { sort?.let { addQueryParameter("sort", it) } }
             .addQueryParameter("offset", ((page - 1) * LIMIT).toString())
             .addQueryParameter("limit", LIMIT.toString())
             .apply { params.forEach { (k, v) -> addQueryParameter(k, v) } }
             .build()
-        val result = client.get(url, headers, Fetch.XHR).parseAs<SeriesListResponse>().data
+        val mangas = client.get(url, headers, Fetch.XHR).parseAs<ExploreResponse>().data?.toSMangas()
             ?: throw IOException("Search failed.")
         // The API keeps hasNext=true past the last result, so stop on the first empty page.
-        return MangasPage(result.series.map { it.toSManga() }, result.hasNext && result.series.isNotEmpty())
+        return MangasPage(mangas, mangas.isNotEmpty())
     }
 
     private suspend fun filterParams(filters: FilterList): Map<String, String> = buildMap {
@@ -155,20 +158,25 @@ abstract class MarvelComics : KeiSource() {
             .addQueryParameter("offset", "0")
             .addQueryParameter("limit", "1")
             .build()
-        client.get(url, headers, Fetch.XHR).parseAs<CreatorSearchResponse>().data?.creators?.firstOrNull()?.creatorId
+        client.get(url, headers, Fetch.XHR).parseAs<ExploreResponse>().data?.creators?.firstOrNull()?.creatorId
             ?: throw IOException("No creator found matching \"$name\".")
     }
 
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
-        val segments = url.pathSegments
-        val id = segments.getOrNull(segments.indexOf("series") + 1)?.toIntOrNull() ?: return null
-        return fetchSeries(id).toSManga()
+        val kind = Kind.entries.firstOrNull { it.path == url.pathSegments.getOrNull(0) } ?: return null
+        val id = url.pathSegments.getOrNull(1)?.toIntOrNull() ?: return null
+        return fetchDetails(kind, id)
     }
 
-    private fun SeriesItemDto.toSManga(): SManga = SManga.create().apply {
-        url = seriesId.toString()
-        title = this@toSManga.title
-        thumbnailUrl = this@toSManga.thumbnailUrl
+    private fun ExploreData.toSMangas(): List<SManga> = series.map { manga(Kind.SERIES, it.seriesId, it.title, it.thumbnailUrl) } +
+        readingGuides.map { manga(Kind.GUIDE, it.readingGuideId, it.title, it.thumbnailUrl) } +
+        characters.map { manga(Kind.CHARACTER, it.characterId, it.name, it.thumbnailUrl) } +
+        creators.map { manga(Kind.CREATOR, it.creatorId, it.name, null) }
+
+    private fun manga(kind: Kind, id: Int, name: String, thumbnail: String?): SManga = SManga.create().apply {
+        url = kind.prefix + id
+        title = name
+        thumbnailUrl = thumbnail
     }
 
     // Details & chapters
@@ -179,55 +187,99 @@ abstract class MarvelComics : KeiSource() {
         fetchDetails: Boolean,
         fetchChapters: Boolean,
     ): SMangaUpdate {
-        val seriesId = manga.url
-        val details = if (fetchDetails) fetchSeries(seriesId.toInt()).toSManga() else manga
-        val chapterList = if (fetchChapters) fetchAllIssues(seriesId) else chapters
+        val kind = Kind.of(manga.url)
+        val id = manga.url.removePrefix(kind.prefix).toInt()
+        val details = if (fetchDetails) fetchDetails(kind, id) else manga
+        val chapterList = if (fetchChapters) fetchChapters(kind, id) else chapters
         return SMangaUpdate(details, chapterList)
     }
 
-    private suspend fun fetchSeries(id: Int): SeriesDto = client.get("$apiUrl/series/$id", headers, Fetch.XHR).parseAs<SeriesResponse>().data
-        ?: throw IOException("Could not load series $id.")
-
-    // me/issues gives the ordered issue ids and the account's access state, but no titles; each issue's
-    // number/title/date comes from its detail endpoint, fetched in small concurrent batches.
-    private suspend fun fetchAllIssues(seriesId: String): List<SChapter> {
-        val items = mutableListOf<IssueDto>()
-        var offset = 0
-        while (true) {
-            val data = client.get(
-                "$apiUrl/series/$seriesId/me/issues?offset=$offset&limit=$LIMIT",
-                headers,
-                Fetch.XHR,
-                ensureSuccess = false,
-            ).parseAs<IssuesResponse>().data
-                ?: throw IOException(
-                    if (isLoggedIn()) {
-                        "Could not load the issue list for this series."
-                    } else {
-                        "Log in to see issues: tap the WebView button on this source and sign in to marvelcomicsapp.com."
-                    },
-                )
-            items += data.items
-            if (!data.hasNext || data.items.isEmpty()) break
-            offset += LIMIT
-        }
-        return coroutineScope {
-            items.chunked(CONCURRENCY).flatMap { chunk ->
-                chunk.map { item -> async { fetchIssue(item.issueId).toSChapter(item) } }.awaitAll()
+    private suspend fun fetchDetails(kind: Kind, id: Int): SManga {
+        val url = "$apiUrl/${kind.path}/$id"
+        return when (kind) {
+            Kind.SERIES -> client.get(url, headers, Fetch.XHR).parseAs<SeriesResponse>().data?.toSManga()
+            Kind.GUIDE -> client.get(url, headers, Fetch.XHR).parseAs<GuideResponse>().data?.let {
+                manga(kind, id, it.title, it.thumbnailUrl).apply {
+                    description = it.description
+                    genre = listOfNotNull("Reading guide", it.type).joinToString()
+                }
             }
-        }.reversed()
+            Kind.CHARACTER -> client.get(url, headers, Fetch.XHR).parseAs<CharacterResponse>().data?.let {
+                manga(kind, id, it.name, it.thumbnailUrl).apply {
+                    description = it.bio
+                    genre = "Character"
+                }
+            }
+            Kind.CREATOR -> client.get(url, headers, Fetch.XHR).parseAs<CreatorResponse>().data?.let {
+                manga(kind, id, it.name, null).apply {
+                    author = it.name
+                    description = it.roles.joinToString().ifEmpty { null }
+                    genre = "Creator"
+                }
+            }
+        } ?: throw IOException("Could not load ${kind.label.lowercase()} $id.")
     }
 
-    private suspend fun fetchIssue(id: Int): IssueDto = client.get("$apiUrl/issues/$id", headers, Fetch.XHR).parseAs<IssueDetailResponse>().data?.issue
-        ?: IssueDto(id)
+    // Titles come from the kind's issue list and the account's lock state from its me/issues list.
+    // Guides keep the site's reading order (no sort); the rest are listed newest first.
+    private suspend fun fetchChapters(kind: Kind, id: Int): List<SChapter> {
+        val base = "$apiUrl/${kind.path}/$id"
+        val sort = if (kind == Kind.GUIDE) null else "NEWEST"
+        val (issues, access, sections) = coroutineScope {
+            val issues = async { allIssues("$base/issues", sort) }
+            val access = async { allIssues("$base/me/issues", null).associateBy { it.issueId } }
+            val sections = async {
+                if (kind != Kind.GUIDE) return@async emptyMap()
+                client.get(base, headers, Fetch.XHR).parseAs<GuideResponse>().data?.sections.orEmpty()
+                    .associate { it.sectionId to it.title }
+            }
+            Triple(issues.await().distinctBy { it.issueId }, access.await(), sections.await())
+        }
+        return when (kind) {
+            Kind.GUIDE -> issues.mapIndexed { i, issue ->
+                issue.toSChapter(access[issue.issueId], sections[issue.sectionId], i + 1f)
+            }.reversed()
+            Kind.SERIES -> issues.map { issue ->
+                val number = issue.issueNumber?.let { ISSUE_NUMBER_REGEX.find(it)?.value?.toFloatOrNull() }
+                // -2 marks the number unknown so the app doesn't read a chapter number from the title.
+                issue.toSChapter(access[issue.issueId], null, number ?: -2f)
+            }
+            // Issues of different series: their numbers would read as one broken sequence.
+            else -> issues.map { it.toSChapter(access[it.issueId], null, -2f) }
+        }
+    }
+
+    // Issue lists cap pages at 20, so once the first page gives the total the rest are fetched in parallel.
+    private suspend fun allIssues(url: String, sort: String?): List<IssueDto> {
+        suspend fun page(offset: Int): IssueListData = client.get(
+            url.toHttpUrl().newBuilder()
+                .apply { sort?.let { addQueryParameter("sort", it) } }
+                .addQueryParameter("offset", offset.toString())
+                .addQueryParameter("limit", LIMIT.toString())
+                .build(),
+            headers,
+            Fetch.XHR,
+            ensureSuccess = false,
+        ).parseAs<IssueListResponse>().data
+            ?: throw IOException(
+                if (isLoggedIn()) {
+                    "Could not load the issue list."
+                } else {
+                    "Log in to see issues: tap the WebView button on this source and sign in to marvelcomicsapp.com."
+                },
+            )
+
+        val first = page(0)
+        val rest = (LIMIT until first.totalCount step LIMIT).chunked(CONCURRENCY).flatMap { offsets ->
+            coroutineScope { offsets.map { async { page(it).all } }.awaitAll() }.flatten()
+        }
+        return first.all + rest
+    }
 
     private fun isLoggedIn(): Boolean = sessionCookies()["D-Comics-Token"].isNullOrEmpty().not()
 
-    private fun SeriesDto.toSManga(): SManga = SManga.create().apply {
-        url = seriesId.toString()
-        title = this@toSManga.title
+    private fun SeriesDto.toSManga(): SManga = manga(Kind.SERIES, seriesId, title, thumbnailUrl).apply {
         description = this@toSManga.description
-        thumbnailUrl = this@toSManga.thumbnailUrl
         author = creators.joinToString()
         // Infinity Comics scroll vertically; MIXED series also hold page-based issues, so only VERTICAL is tagged.
         genre = if (viewerType == "VERTICAL") "Webtoon, Long Strip" else null
@@ -238,15 +290,14 @@ abstract class MarvelComics : KeiSource() {
         }
     }
 
-    // `state` is the account's entry from me/issues; the issue detail itself carries no access info.
-    private fun IssueDto.toSChapter(state: IssueDto): SChapter = SChapter.create().apply {
+    private fun IssueDto.toSChapter(state: IssueDto?, section: String?, number: Float): SChapter = SChapter.create().apply {
         url = issueId.toString()
-        val label = title?.takeIf { it.isNotBlank() } ?: issueNumber?.let { "#$it" } ?: "Issue #$issueId"
-        val lock = state.lockReason()
+        val label = listOfNotNull(title?.takeIf { it.isNotBlank() }, issueNumber?.takeIf { it.isNotBlank() })
+            .joinToString(" ").ifEmpty { "Issue #$issueId" }
+        val lock = state?.lockReason()
         name = if (lock != null) "🔒 $label" else label
-        scanlator = lock
-        // -2 marks the number unknown so the app doesn't read a chapter number from the title.
-        chapterNumber = issueNumber?.let { ISSUE_NUMBER_REGEX.find(it)?.value?.toFloatOrNull() } ?: -2f
+        scanlator = listOfNotNull(section, lock).joinToString(" • ").ifEmpty { null }
+        chapterNumber = number
         dateUpload = dateFormat.tryParseDate(publicationDate)
     }
 
@@ -261,7 +312,10 @@ abstract class MarvelComics : KeiSource() {
         else -> "Locked"
     }
 
-    override fun getMangaUrl(manga: SManga): String = "$baseUrl/series/${manga.url}"
+    override fun getMangaUrl(manga: SManga): String {
+        val kind = Kind.of(manga.url)
+        return "$baseUrl/${kind.path}/${manga.url.removePrefix(kind.prefix)}"
+    }
 
     override fun getChapterUrl(chapter: SChapter): String = "$baseUrl/issues/${chapter.url}"
 
@@ -284,6 +338,8 @@ abstract class MarvelComics : KeiSource() {
     // Filters
 
     override fun getFilterList(data: JsonElement?): FilterList = FilterList(
+        KindFilter(),
+        Filter.Header("The filters below apply to series only"),
         SortFilter(),
         BrandFilter(),
         CreatorFilter(),

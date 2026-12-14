@@ -3,16 +3,40 @@ package eu.kanade.tachiyomi.extension.en.marvelcomics
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonPrimitive
 
+// Browse and search share one envelope; only the list matching the requested kind is filled.
 @Serializable
-class SeriesListResponse(
-    val data: SeriesListData? = null,
+class ExploreResponse(
+    val data: ExploreData? = null,
 )
 
 @Serializable
-class SeriesListData(
+class ExploreData(
     val series: List<SeriesItemDto> = emptyList(),
+    val readingGuides: List<GuideItemDto> = emptyList(),
+    val characters: List<CharacterItemDto> = emptyList(),
+    val creators: List<CreatorItemDto> = emptyList(),
     val hasNext: Boolean = false,
     val cursor: String? = null,
+)
+
+@Serializable
+class GuideItemDto(
+    val readingGuideId: Int,
+    val title: String,
+    val thumbnailUrl: String? = null,
+)
+
+@Serializable
+class CharacterItemDto(
+    val characterId: Int,
+    val name: String,
+    val thumbnailUrl: String? = null,
+)
+
+@Serializable
+class CreatorItemDto(
+    val creatorId: Int,
+    val name: String,
 )
 
 @Serializable
@@ -39,15 +63,62 @@ class SeriesDto(
 )
 
 @Serializable
-class IssuesResponse(
-    val data: IssuesData? = null,
+class GuideResponse(
+    val data: GuideDto? = null,
 )
 
 @Serializable
-class IssuesData(
-    val items: List<IssueDto> = emptyList(),
-    val hasNext: Boolean = false,
+class GuideDto(
+    val title: String,
+    val type: String? = null,
+    val description: String? = null,
+    val thumbnailUrl: String? = null,
+    val sections: List<SectionDto> = emptyList(),
 )
+
+@Serializable
+class SectionDto(
+    val sectionId: Int,
+    val title: String,
+)
+
+@Serializable
+class CharacterResponse(
+    val data: CharacterDto? = null,
+)
+
+@Serializable
+class CharacterDto(
+    val name: String,
+    val bio: String? = null,
+    val thumbnailUrl: String? = null,
+)
+
+@Serializable
+class CreatorResponse(
+    val data: CreatorDetailDto? = null,
+)
+
+@Serializable
+class CreatorDetailDto(
+    val name: String,
+    val roles: List<String> = emptyList(),
+)
+
+// Titled issue lists use "issues"; the account's me/issues lists use "items".
+@Serializable
+class IssueListResponse(
+    val data: IssueListData? = null,
+)
+
+@Serializable
+class IssueListData(
+    private val issues: List<IssueDto> = emptyList(),
+    private val items: List<IssueDto> = emptyList(),
+    val totalCount: Int = 0,
+) {
+    val all: List<IssueDto> get() = issues.ifEmpty { items }
+}
 
 @Serializable
 class IssueDto(
@@ -55,6 +126,7 @@ class IssueDto(
     val issueNumber: String? = null,
     val title: String? = null,
     val publicationDate: String? = null,
+    val sectionId: Int? = null,
     val accessState: String? = null,
     // Shape not observed yet (needs a RELEASE_GAP issue on a logged-in account), so read loosely.
     val accessibleDate: JsonPrimitive? = null,
@@ -96,29 +168,4 @@ class ViewerPages(
 @Serializable
 class PageDto(
     val imageUrl: String,
-)
-
-@Serializable
-class IssueDetailResponse(
-    val data: IssueDetailData? = null,
-)
-
-@Serializable
-class IssueDetailData(
-    val issue: IssueDto,
-)
-
-@Serializable
-class CreatorSearchResponse(
-    val data: CreatorSearchData? = null,
-)
-
-@Serializable
-class CreatorSearchData(
-    val creators: List<CreatorDto> = emptyList(),
-)
-
-@Serializable
-class CreatorDto(
-    val creatorId: Int,
 )
