@@ -40,7 +40,7 @@ abstract class MarvelComics : KeiSource() {
 
     private val dateFormat = DateTimeFormatter.ISO_LOCAL_DATE
 
-    // A stable per-install id; the server accepts any UUID and only uses it to group a device.
+    // Fallback device id for when the user hasn't opened the site in WebView yet.
     private val deviceId: String
         get() = preferences.getString(PREF_DEVICE_ID, null) ?: UUID.randomUUID().toString().also {
             preferences.edit().putString(PREF_DEVICE_ID, it).apply()
@@ -55,14 +55,17 @@ abstract class MarvelComics : KeiSource() {
         if (request.url.host != apiHost) return chain.proceed(request)
         val builder = request.newBuilder()
             .header("D-Comics-Client-Platform", "Web")
-            .header("D-Comics-Device-Id", deviceId)
             .header("D-Comics-Timezone", "UTC")
             .header("Accept-Language", "en")
             .header("traceparent", traceparent())
-        val cookies = sessionCookie()
-        cookies.takeIf { it.isNotEmpty() }?.let { builder.header("Cookie", it) }
-        // The site stores the auth token in a D-Comics-Token cookie and resends it as a header; the API reads the header.
-        authToken(cookies)?.let { builder.header("D-Comics-Token", it) }
+        val cookies = sessionCookies()
+        if (cookies.isNotEmpty()) {
+            builder.header("Cookie", cookies.entries.joinToString("; ") { "${it.key}=${it.value}" })
+        }
+        // The login token is bound to the server-issued device id the site keeps in a cookie,
+        // so both must come from the WebView session; a made-up id makes the token count as logged out.
+        builder.header("D-Comics-Device-Id", cookies["d-comics-device-id"]?.decoded() ?: deviceId)
+        cookies["D-Comics-Token"]?.decoded()?.takeIf { it.isNotEmpty() }?.let { builder.header("D-Comics-Token", it) }
         return chain.proceed(builder.build())
     }
 
@@ -70,21 +73,15 @@ abstract class MarvelComics : KeiSource() {
 
     private fun randomHex(length: Int): String = (1..length).joinToString("") { "0123456789abcdef".random().toString() }
 
-    private fun sessionCookie(): String = try {
+    private fun sessionCookies(): Map<String, String> = try {
         CookieManager.getInstance().getCookie(baseUrl).orEmpty()
     } catch (_: Exception) {
         ""
-    }
+    }.split(";")
+        .mapNotNull { it.trim().split("=", limit = 2).takeIf { p -> p.size == 2 && p[0].isNotEmpty() } }
+        .associate { (k, v) -> k to v }
 
-    // The site stores the login JWT in a "d-comics-auth-token" cookie and resends it as the
-    // D-Comics-Token header. Match that name first, then fall back to any JWT-shaped cookie value.
-    private fun authToken(cookies: String): String? {
-        val pairs = cookies.split(";")
-            .mapNotNull { it.trim().split("=", limit = 2).takeIf { p -> p.size == 2 } }
-            .map { (k, v) -> k to URLDecoder.decode(v, "UTF-8") }
-        return pairs.firstOrNull { it.first.equals("d-comics-auth-token", ignoreCase = true) }?.second
-            ?: pairs.map { it.second }.firstOrNull { JWT_REGEX.matches(it) }
-    }
+    private fun String.decoded(): String = URLDecoder.decode(this, "UTF-8")
 
     // Popular (alphabetical catalog) & Latest (newest first)
 
@@ -185,7 +182,7 @@ abstract class MarvelComics : KeiSource() {
     private suspend fun fetchIssue(id: Int): IssueDto = client.get("$apiUrl/issues/$id", headers, Fetch.XHR).parseAs<IssueDetailResponse>().data?.issue
         ?: IssueDto(id)
 
-    private fun isLoggedIn(): Boolean = authToken(sessionCookie()) != null
+    private fun isLoggedIn(): Boolean = sessionCookies()["D-Comics-Token"].isNullOrEmpty().not()
 
     private fun SeriesDto.toSManga(): SManga = SManga.create().apply {
         url = seriesId.toString()
@@ -238,7 +235,6 @@ abstract class MarvelComics : KeiSource() {
         private const val CONCURRENCY = 8
         private const val PREF_DEVICE_ID = "pref_device_id"
         private val ISSUE_NUMBER_REGEX = Regex("""\d+(\.\d+)?""")
-        private val JWT_REGEX = Regex("""eyJ[\w-]+\.[\w-]+\.[\w-]+""")
 
         private val SORTS = listOf(
             "A-Z" to "A_TO_Z",
