@@ -57,6 +57,8 @@ abstract class MarvelComics : KeiSource() {
         if (request.url.host != apiHost) return chain.proceed(request)
         val builder = request.newBuilder()
             .header("D-Comics-Client-Platform", "Web")
+            .header("D-Comics-Device-Name", "Android, Chrome")
+            .header("Content-Type", "application/json")
             .header("D-Comics-Timezone", "UTC")
             .header("Accept-Language", "en")
             .header("traceparent", traceparent())
