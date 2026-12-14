@@ -1,0 +1,202 @@
+package eu.kanade.tachiyomi.extension.en.marvelcomics
+
+import android.webkit.CookieManager
+import eu.kanade.tachiyomi.source.model.Filter
+import eu.kanade.tachiyomi.source.model.FilterList
+import keiyoushi.annotation.Source
+import keiyoushi.network.Fetch
+import keiyoushi.network.get
+import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
+import keiyoushi.utils.firstInstanceOrNull
+import keiyoushi.utils.getPreferencesLazy
+import keiyoushi.utils.parseAs
+import keiyoushi.utils.tryParseDate
+import kotlinx.serialization.json.JsonElement
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.Interceptor
+import okhttp3.OkHttpClient
+import okhttp3.Response
+import java.io.IOException
+import java.time.format.DateTimeFormatter
+import java.util.UUID
+
+@Source
+abstract class MarvelComics : KeiSource() {
+
+    private val apiUrl get() = "$baseUrl/api/v1"
+    private val apiHost get() = baseUrl.toHttpUrl().host
+
+    private val preferences by getPreferencesLazy()
+
+    private val dateFormat = DateTimeFormatter.ISO_LOCAL_DATE
+
+    // A stable per-install id; the server accepts any UUID and only uses it to group a device.
+    private val deviceId: String
+        get() = preferences.getString(PREF_DEVICE_ID, null) ?: UUID.randomUUID().toString().also {
+            preferences.edit().putString(PREF_DEVICE_ID, it).apply()
+        }
+
+    override fun OkHttpClient.Builder.configureClient() = addInterceptor(::apiHeaders)
+
+    // The web client sends a D-Comics-* header set and a random W3C traceparent on every /api call;
+    // reading also needs the logged-in session cookie. The server rejects requests without these.
+    private fun apiHeaders(chain: Interceptor.Chain): Response {
+        val request = chain.request()
+        if (request.url.host != apiHost) return chain.proceed(request)
+        val builder = request.newBuilder()
+            .header("D-Comics-Client-Platform", "Web")
+            .header("D-Comics-Device-Id", deviceId)
+            .header("D-Comics-Timezone", "UTC")
+            .header("Accept-Language", "en")
+            .header("traceparent", traceparent())
+        sessionCookie().takeIf { it.isNotEmpty() }?.let { builder.header("Cookie", it) }
+        return chain.proceed(builder.build())
+    }
+
+    private fun traceparent(): String = "00-${randomHex(32)}-${randomHex(16)}-01"
+
+    private fun randomHex(length: Int): String = (1..length).joinToString("") { "0123456789abcdef".random().toString() }
+
+    private fun sessionCookie(): String = try {
+        CookieManager.getInstance().getCookie(baseUrl).orEmpty()
+    } catch (_: Exception) {
+        ""
+    }
+
+    // Popular (alphabetical catalog) & Latest (newest first)
+
+    override suspend fun getPopularMangaList(page: Int): MangasPage = browse(page, "A_TO_Z")
+
+    override suspend fun getLatestMangaList(page: Int): MangasPage = browse(page, "NEWEST_FIRST")
+
+    private suspend fun browse(page: Int, sort: String): MangasPage {
+        val result = client.get(
+            "$apiUrl/explore/categories/series?sort=$sort&offset=${(page - 1) * LIMIT}&limit=$LIMIT",
+            headers,
+            Fetch.XHR,
+        ).parseAs<SeriesListResponse>().data ?: throw IOException("Could not load series.")
+        return MangasPage(result.series.map { it.toSManga() }, result.hasNext)
+    }
+
+    // Search
+
+    override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
+        val sort = filters.firstInstanceOrNull<SortFilter>()?.selected ?: SORTS[0].second
+        if (query.isBlank()) return browse(page, sort)
+        val result = client.get(
+            "$apiUrl/explore/search/series?query=$query&sort=$sort&offset=${(page - 1) * LIMIT}&limit=$LIMIT",
+            headers,
+            Fetch.XHR,
+        ).parseAs<SeriesListResponse>().data ?: throw IOException("Search failed.")
+        return MangasPage(result.series.map { it.toSManga() }, result.hasNext)
+    }
+
+    override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
+        val segments = url.pathSegments
+        val id = segments.getOrNull(segments.indexOf("series") + 1)?.toIntOrNull() ?: return null
+        return fetchSeries(id).toSManga()
+    }
+
+    private fun SeriesItemDto.toSManga(): SManga = SManga.create().apply {
+        url = seriesId.toString()
+        title = this@toSManga.title
+        thumbnailUrl = this@toSManga.thumbnailUrl
+    }
+
+    // Details & chapters
+
+    override suspend fun getMangaUpdate(
+        manga: SManga,
+        chapters: List<SChapter>,
+        fetchDetails: Boolean,
+        fetchChapters: Boolean,
+    ): SMangaUpdate {
+        val seriesId = manga.url
+        val details = if (fetchDetails) fetchSeries(seriesId.toInt()).toSManga() else manga
+        val chapterList = if (fetchChapters) fetchAllIssues(seriesId) else chapters
+        return SMangaUpdate(details, chapterList)
+    }
+
+    private suspend fun fetchSeries(id: Int): SeriesDto = client.get("$apiUrl/series/$id", headers, Fetch.XHR).parseAs<SeriesResponse>().data
+        ?: throw IOException("Could not load series $id.")
+
+    private suspend fun fetchAllIssues(seriesId: String): List<SChapter> {
+        val chapters = mutableListOf<SChapter>()
+        var offset = 0
+        while (true) {
+            val data = client.get(
+                "$apiUrl/series/$seriesId/issues?offset=$offset&limit=$LIMIT&sort=OLDEST_FIRST",
+                headers,
+                Fetch.XHR,
+            ).parseAs<IssuesResponse>().data ?: break
+            data.issues.mapTo(chapters) { it.toSChapter() }
+            if (!data.hasNext || data.issues.isEmpty()) break
+            offset += LIMIT
+        }
+        return chapters.reversed()
+    }
+
+    private fun SeriesDto.toSManga(): SManga = SManga.create().apply {
+        url = seriesId.toString()
+        title = this@toSManga.title
+        description = this@toSManga.description
+        thumbnailUrl = this@toSManga.thumbnailUrl
+        author = creators.joinToString()
+        genre = if (viewerType != null && viewerType != "HORIZONTAL") "Long Strip" else null
+        status = when (this@toSManga.status) {
+            "ONGOING" -> SManga.Status.ONGOING
+            "COMPLETED" -> SManga.Status.COMPLETED
+            else -> SManga.Status.UNKNOWN
+        }
+    }
+
+    private fun IssueDto.toSChapter(): SChapter = SChapter.create().apply {
+        url = issueId.toString()
+        name = buildString {
+            issueNumber?.let { append(it).append(' ') }
+            append(title ?: "Issue")
+        }.trim()
+        chapterNumber = issueNumber?.removePrefix("#")?.toFloatOrNull() ?: -1f
+        dateUpload = dateFormat.tryParseDate(publicationDate)
+    }
+
+    override fun getMangaUrl(manga: SManga): String = "$baseUrl/series/${manga.url}"
+
+    override fun getChapterUrl(chapter: SChapter): String = "$baseUrl/issues/${chapter.url}"
+
+    // Pages
+
+    override suspend fun getPageList(chapter: SChapter): List<Page> {
+        val response = client.get("$apiUrl/viewer/issues/${chapter.url}", headers, Fetch.XHR, ensureSuccess = false)
+        val body = response.parseAs<ViewerResponse>()
+        val pages = body.data?.pages?.mapNotNull { it.image }
+            ?: throw IOException("This issue isn't readable on your account. Log in with the WebView button and make sure your subscription covers it.")
+        return pages.mapIndexed { i, url -> Page(i, imageUrl = url) }
+    }
+
+    // Filters
+
+    override fun getFilterList(data: JsonElement?): FilterList = FilterList(SortFilter())
+
+    private class SortFilter : Filter.Select<String>("Sort by", SORTS.map { it.first }.toTypedArray()) {
+        val selected: String get() = SORTS[state].second
+    }
+
+    companion object {
+        private const val LIMIT = 20
+        private const val PREF_DEVICE_ID = "pref_device_id"
+
+        private val SORTS = listOf(
+            "A-Z" to "A_TO_Z",
+            "Z-A" to "Z_TO_A",
+            "Newest" to "NEWEST_FIRST",
+            "Oldest" to "OLDEST_FIRST",
+        )
+    }
+}

@@ -1,0 +1,74 @@
+package eu.kanade.tachiyomi.extension.en.marvelcomics
+
+import kotlinx.serialization.Serializable
+
+@Serializable
+class SeriesListResponse(
+    val data: SeriesListData? = null,
+)
+
+@Serializable
+class SeriesListData(
+    val series: List<SeriesItemDto> = emptyList(),
+    val hasNext: Boolean = false,
+)
+
+@Serializable
+class SeriesItemDto(
+    val seriesId: Int,
+    val title: String,
+    val thumbnailUrl: String? = null,
+)
+
+@Serializable
+class SeriesResponse(
+    val data: SeriesDto? = null,
+)
+
+@Serializable
+class SeriesDto(
+    val seriesId: Int,
+    val title: String,
+    val description: String? = null,
+    val status: String? = null,
+    val viewerType: String? = null,
+    val thumbnailUrl: String? = null,
+    val creators: List<String> = emptyList(),
+)
+
+@Serializable
+class IssuesResponse(
+    val data: IssuesData? = null,
+)
+
+@Serializable
+class IssuesData(
+    val issues: List<IssueDto> = emptyList(),
+    val hasNext: Boolean = false,
+)
+
+@Serializable
+class IssueDto(
+    val issueId: Int,
+    val issueNumber: String? = null,
+    val title: String? = null,
+    val publicationDate: String? = null,
+)
+
+@Serializable
+class ViewerResponse(
+    val data: ViewerData? = null,
+)
+
+@Serializable
+class ViewerData(
+    val pages: List<PageDto> = emptyList(),
+)
+
+@Serializable
+class PageDto(
+    val url: String? = null,
+    val imageUrl: String? = null,
+) {
+    val image: String? get() = imageUrl ?: url
+}
