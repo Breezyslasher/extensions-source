@@ -103,3 +103,18 @@ class IssueDetailResponse(
 class IssueDetailData(
     val issue: IssueDto,
 )
+
+@Serializable
+class CreatorSearchResponse(
+    val data: CreatorSearchData? = null,
+)
+
+@Serializable
+class CreatorSearchData(
+    val creators: List<CreatorDto> = emptyList(),
+)
+
+@Serializable
+class CreatorDto(
+    val creatorId: Int,
+)

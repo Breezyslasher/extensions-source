@@ -1,7 +1,6 @@
 package eu.kanade.tachiyomi.extension.en.marvelcomics
 
 import android.webkit.CookieManager
-import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
@@ -89,22 +88,24 @@ abstract class MarvelComics : KeiSource() {
 
     // Popular (alphabetical catalog) & Latest (newest first)
 
-    override suspend fun getPopularMangaList(page: Int): MangasPage = browse(page, "A_TO_Z")
+    override suspend fun getPopularMangaList(page: Int): MangasPage = browse(page, "A_TO_Z", emptyMap())
 
-    override suspend fun getLatestMangaList(page: Int): MangasPage = browse(page, "NEWEST_FIRST")
+    override suspend fun getLatestMangaList(page: Int): MangasPage = browse(page, "NEWEST_FIRST", emptyMap())
 
-    // Browse is cursor-paged (offset is ignored), so the cursor for each page is cached as pages are walked.
+    // Browse is cursor-paged (offset is ignored), so the cursor for each page is cached per sort and filter set.
     private val browseCursors = HashMap<String, HashMap<Int, String>>()
 
-    private suspend fun browse(page: Int, sort: String): MangasPage {
-        val cursors = browseCursors.getOrPut(sort) { HashMap() }
+    private suspend fun browse(page: Int, sort: String, params: Map<String, String>): MangasPage {
+        val cursors = browseCursors.getOrPut("$sort $params") { HashMap() }
         if (page == 1) cursors.clear()
-        val cursorParam = cursors[page]?.let { "&cursor=$it" }.orEmpty()
-        val result = client.get(
-            "$apiUrl/explore/categories/series?sort=$sort&limit=$LIMIT$cursorParam",
-            headers,
-            Fetch.XHR,
-        ).parseAs<SeriesListResponse>().data ?: throw IOException("Could not load series.")
+        val url = "$apiUrl/explore/categories/series".toHttpUrl().newBuilder()
+            .addQueryParameter("sort", sort)
+            .addQueryParameter("limit", LIMIT.toString())
+            .apply { params.forEach { (k, v) -> addQueryParameter(k, v) } }
+            .apply { cursors[page]?.let { addQueryParameter("cursor", it) } }
+            .build()
+        val result = client.get(url, headers, Fetch.XHR).parseAs<SeriesListResponse>().data
+            ?: throw IOException("Could not load series.")
         val hasNext = result.hasNext && result.cursor != null
         if (hasNext) cursors[page + 1] = result.cursor!!
         return MangasPage(result.series.map { it.toSManga() }, hasNext)
@@ -114,14 +115,46 @@ abstract class MarvelComics : KeiSource() {
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
         val sort = filters.firstInstanceOrNull<SortFilter>()?.selected ?: SORTS[0].second
-        if (query.isBlank()) return browse(page, sort)
-        val result = client.get(
-            "$apiUrl/explore/search/series?query=$query&sort=$sort&offset=${(page - 1) * LIMIT}&limit=$LIMIT",
-            headers,
-            Fetch.XHR,
-        ).parseAs<SeriesListResponse>().data ?: throw IOException("Search failed.")
+        val params = filterParams(filters)
+        if (query.isBlank()) return browse(page, sort, params)
+        val url = "$apiUrl/explore/search/series".toHttpUrl().newBuilder()
+            .addQueryParameter("query", query)
+            .addQueryParameter("sort", sort)
+            .addQueryParameter("offset", ((page - 1) * LIMIT).toString())
+            .addQueryParameter("limit", LIMIT.toString())
+            .apply { params.forEach { (k, v) -> addQueryParameter(k, v) } }
+            .build()
+        val result = client.get(url, headers, Fetch.XHR).parseAs<SeriesListResponse>().data
+            ?: throw IOException("Search failed.")
         // The API keeps hasNext=true past the last result, so stop on the first empty page.
         return MangasPage(result.series.map { it.toSManga() }, result.hasNext && result.series.isNotEmpty())
+    }
+
+    private suspend fun filterParams(filters: FilterList): Map<String, String> = buildMap {
+        filters.firstInstanceOrNull<BrandFilter>()?.selectedIds?.takeIf { it.isNotEmpty() }
+            ?.let { put("brandIds", it.joinToString(",")) }
+        filters.firstInstanceOrNull<CreatorFilter>()?.state?.trim()?.takeIf { it.isNotEmpty() }
+            ?.let { put("creatorIds", creatorId(it).toString()) }
+        filters.firstInstanceOrNull<YearFromFilter>()?.state?.let(::year)?.let { put("publicationDateFrom", "$it-01-01") }
+        filters.firstInstanceOrNull<YearToFilter>()?.state?.let(::year)?.let { put("publicationDateTo", "$it-12-31") }
+    }
+
+    private fun year(text: String): Int? {
+        val value = text.trim().ifEmpty { return null }
+        return value.toIntOrNull()?.takeIf { it in 1900..2100 } ?: throw IOException("\"$value\" isn't a year, e.g. 2015.")
+    }
+
+    // The API filters by creator id; resolve the typed name to the site's best match once per name.
+    private val creatorIds = HashMap<String, Int>()
+
+    private suspend fun creatorId(name: String): Int = creatorIds.getOrPut(name.lowercase()) {
+        val url = "$apiUrl/explore/search/creators".toHttpUrl().newBuilder()
+            .addQueryParameter("query", name)
+            .addQueryParameter("offset", "0")
+            .addQueryParameter("limit", "1")
+            .build()
+        client.get(url, headers, Fetch.XHR).parseAs<CreatorSearchResponse>().data?.creators?.firstOrNull()?.creatorId
+            ?: throw IOException("No creator found matching \"$name\".")
     }
 
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
@@ -235,23 +268,18 @@ abstract class MarvelComics : KeiSource() {
 
     // Filters
 
-    override fun getFilterList(data: JsonElement?): FilterList = FilterList(SortFilter())
-
-    private class SortFilter : Filter.Select<String>("Sort by", SORTS.map { it.first }.toTypedArray()) {
-        val selected: String get() = SORTS[state].second
-    }
+    override fun getFilterList(data: JsonElement?): FilterList = FilterList(
+        SortFilter(),
+        BrandFilter(),
+        CreatorFilter(),
+        YearFromFilter(),
+        YearToFilter(),
+    )
 
     companion object {
         private const val LIMIT = 20
         private const val CONCURRENCY = 8
         private const val PREF_DEVICE_ID = "pref_device_id"
         private val ISSUE_NUMBER_REGEX = Regex("""\d+(\.\d+)?""")
-
-        private val SORTS = listOf(
-            "A-Z" to "A_TO_Z",
-            "Z-A" to "Z_TO_A",
-            "Newest" to "NEWEST_FIRST",
-            "Oldest" to "OLDEST_FIRST",
-        )
     }
 }
