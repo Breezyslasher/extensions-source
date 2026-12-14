@@ -225,7 +225,7 @@ abstract class MarvelComics : KeiSource() {
             client.post("$apiUrl/devices/permission", headers, Fetch.XHR, "".toRequestBody(null), ensureSuccess = false).close()
             body = fetchViewer(chapter.url)
         }
-        val pages = body.data?.pages?.map { it.imageUrl }
+        val pages = body.data?.imageUrls
             ?: throw IOException("Can't open this issue (${body.error?.code ?: "unknown error"}). Log in with the WebView button and make sure your subscription covers it.")
         return pages.mapIndexed { i, url -> Page(i, imageUrl = url) }
     }

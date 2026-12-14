@@ -72,8 +72,16 @@ class ApiError(
 class ViewerData(
     private val horizontal: ViewerPages? = null,
     private val vertical: ViewerPages? = null,
+    private val imageToken: String? = null,
+    private val imageTokenEnabled: Boolean = false,
 ) {
-    val pages: List<PageDto>? get() = (horizontal ?: vertical)?.pages
+    // Page images sit behind Akamai token auth; the site appends the issued token as __token__.
+    val imageUrls: List<String>?
+        get() = (horizontal ?: vertical)?.pages?.map { page ->
+            val token = imageToken?.takeIf { imageTokenEnabled && it.isNotEmpty() }
+                ?: return@map page.imageUrl
+            page.imageUrl + (if ('?' in page.imageUrl) "&" else "?") + "__token__=" + token
+        }
 }
 
 @Serializable
