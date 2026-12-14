@@ -43,7 +43,7 @@ class IssuesResponse(
 
 @Serializable
 class IssuesData(
-    val issues: List<IssueDto> = emptyList(),
+    val items: List<IssueDto> = emptyList(),
     val hasNext: Boolean = false,
 )
 
@@ -53,6 +53,7 @@ class IssueDto(
     val issueNumber: String? = null,
     val title: String? = null,
     val publicationDate: String? = null,
+    val accessState: String? = null,
 )
 
 @Serializable

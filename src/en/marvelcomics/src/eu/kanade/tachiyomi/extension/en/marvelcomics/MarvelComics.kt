@@ -143,7 +143,7 @@ abstract class MarvelComics : KeiSource() {
         var offset = 0
         while (true) {
             val data = client.get(
-                "$apiUrl/series/$seriesId/issues?offset=$offset&limit=$LIMIT&sort=OLDEST_FIRST",
+                "$apiUrl/series/$seriesId/me/issues?offset=$offset&limit=$LIMIT",
                 headers,
                 Fetch.XHR,
                 ensureSuccess = false,
@@ -155,8 +155,8 @@ abstract class MarvelComics : KeiSource() {
                         "Log in to see issues: tap the WebView button on this source and sign in to marvelcomicsapp.com."
                     },
                 )
-            data.issues.mapTo(chapters) { it.toSChapter() }
-            if (!data.hasNext || data.issues.isEmpty()) break
+            data.items.mapTo(chapters) { it.toSChapter() }
+            if (!data.hasNext || data.items.isEmpty()) break
             offset += LIMIT
         }
         return chapters.reversed()
@@ -180,10 +180,9 @@ abstract class MarvelComics : KeiSource() {
 
     private fun IssueDto.toSChapter(): SChapter = SChapter.create().apply {
         url = issueId.toString()
-        name = buildString {
-            issueNumber?.let { append(it).append(' ') }
-            append(title ?: "Issue")
-        }.trim()
+        val label = listOfNotNull(issueNumber, title).joinToString(" ").ifBlank { "Issue $issueId" }
+        // Mark issues the account can't open (e.g. NOT_SUBSCRIBED).
+        name = if (accessState == "NOT_SUBSCRIBED") "🔒 $label" else label
         chapterNumber = issueNumber?.removePrefix("#")?.toFloatOrNull() ?: -1f
         dateUpload = dateFormat.tryParseDate(publicationDate)
     }
