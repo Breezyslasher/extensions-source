@@ -54,6 +54,7 @@ abstract class MarvelComics : KeiSource() {
     // reading also needs the logged-in session cookie. The server rejects requests without these.
     private fun apiHeaders(chain: Interceptor.Chain): Response {
         val request = chain.request()
+        if (request.url.host.startsWith("dcp-content")) return imageDiagnostics(chain)
         if (request.url.host != apiHost) return chain.proceed(request)
         val builder = request.newBuilder()
             .header("D-Comics-Client-Platform", "Web")
@@ -71,6 +72,19 @@ abstract class MarvelComics : KeiSource() {
         builder.header("D-Comics-Device-Id", cookies["d-comics-device-id"]?.decoded() ?: deviceId)
         cookies["D-Comics-Token"]?.decoded()?.takeIf { it.isNotEmpty() }?.let { builder.header("D-Comics-Token", it) }
         return chain.proceed(builder.build())
+    }
+
+    // TEMP: explain image 403s so we can tell a missing token from an expired or rejected one.
+    private fun imageDiagnostics(chain: Interceptor.Chain): Response {
+        val request = chain.request()
+        val response = chain.proceed(request)
+        if (response.code != 403) return response
+        response.close()
+        val token = request.url.queryParameter("__token__")
+        val exp = token?.split("~")?.firstOrNull { it.startsWith("exp=") }?.substringAfter("=")?.toLongOrNull()
+        val left = exp?.let { it - System.currentTimeMillis() / 1000 }
+        val keys = token?.split("~")?.joinToString(",") { it.substringBefore("=") }
+        throw IOException("Image 403: token=${if (token == null) "MISSING" else "present[$keys]"} expiresIn=${left ?: "?"}s query=${request.url.encodedQuery?.length ?: 0}ch")
     }
 
     private fun traceparent(): String = "00-${randomHex(32)}-${randomHex(16)}-01"
