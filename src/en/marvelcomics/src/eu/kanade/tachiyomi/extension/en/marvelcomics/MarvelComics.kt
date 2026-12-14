@@ -137,6 +137,7 @@ abstract class MarvelComics : KeiSource() {
     private suspend fun fetchSeries(id: Int): SeriesDto = client.get("$apiUrl/series/$id", headers, Fetch.XHR).parseAs<SeriesResponse>().data
         ?: throw IOException("Could not load series $id.")
 
+    // The issue list (with titles) is login-gated; the API returns a 400 envelope for signed-out requests.
     private suspend fun fetchAllIssues(seriesId: String): List<SChapter> {
         val chapters = mutableListOf<SChapter>()
         var offset = 0
@@ -145,13 +146,23 @@ abstract class MarvelComics : KeiSource() {
                 "$apiUrl/series/$seriesId/issues?offset=$offset&limit=$LIMIT&sort=OLDEST_FIRST",
                 headers,
                 Fetch.XHR,
-            ).parseAs<IssuesResponse>().data ?: break
+                ensureSuccess = false,
+            ).parseAs<IssuesResponse>().data
+                ?: throw IOException(
+                    if (isLoggedIn()) {
+                        "Could not load the issue list for this series."
+                    } else {
+                        "Log in to see issues: tap the WebView button on this source and sign in to marvelcomicsapp.com."
+                    },
+                )
             data.issues.mapTo(chapters) { it.toSChapter() }
             if (!data.hasNext || data.issues.isEmpty()) break
             offset += LIMIT
         }
         return chapters.reversed()
     }
+
+    private fun isLoggedIn(): Boolean = authToken(sessionCookie()) != null
 
     private fun SeriesDto.toSManga(): SManga = SManga.create().apply {
         url = seriesId.toString()
