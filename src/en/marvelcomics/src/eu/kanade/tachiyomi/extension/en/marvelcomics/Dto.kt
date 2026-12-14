@@ -73,3 +73,13 @@ class PageDto(
 ) {
     val image: String? get() = imageUrl ?: url
 }
+
+@Serializable
+class IssueDetailResponse(
+    val data: IssueDetailData? = null,
+)
+
+@Serializable
+class IssueDetailData(
+    val issue: IssueDto,
+)

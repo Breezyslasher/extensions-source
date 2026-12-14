@@ -16,6 +16,9 @@ import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.tryParseDate
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.JsonElement
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -137,9 +140,10 @@ abstract class MarvelComics : KeiSource() {
     private suspend fun fetchSeries(id: Int): SeriesDto = client.get("$apiUrl/series/$id", headers, Fetch.XHR).parseAs<SeriesResponse>().data
         ?: throw IOException("Could not load series $id.")
 
-    // The issue list (with titles) is login-gated; the API returns a 400 envelope for signed-out requests.
+    // me/issues gives the ordered issue ids and the account's access state, but no titles; each issue's
+    // number/title/date comes from its detail endpoint, fetched in small concurrent batches.
     private suspend fun fetchAllIssues(seriesId: String): List<SChapter> {
-        val chapters = mutableListOf<SChapter>()
+        val items = mutableListOf<IssueDto>()
         var offset = 0
         while (true) {
             val data = client.get(
@@ -155,12 +159,19 @@ abstract class MarvelComics : KeiSource() {
                         "Log in to see issues: tap the WebView button on this source and sign in to marvelcomicsapp.com."
                     },
                 )
-            data.items.mapTo(chapters) { it.toSChapter() }
+            items += data.items
             if (!data.hasNext || data.items.isEmpty()) break
             offset += LIMIT
         }
-        return chapters.reversed()
+        return coroutineScope {
+            items.chunked(CONCURRENCY).flatMap { chunk ->
+                chunk.map { item -> async { fetchIssue(item.issueId).toSChapter(item.accessState) } }.awaitAll()
+            }
+        }.reversed()
     }
+
+    private suspend fun fetchIssue(id: Int): IssueDto = client.get("$apiUrl/issues/$id", headers, Fetch.XHR).parseAs<IssueDetailResponse>().data?.issue
+        ?: IssueDto(id)
 
     private fun isLoggedIn(): Boolean = authToken(sessionCookie()) != null
 
@@ -178,12 +189,13 @@ abstract class MarvelComics : KeiSource() {
         }
     }
 
-    private fun IssueDto.toSChapter(): SChapter = SChapter.create().apply {
+    private fun IssueDto.toSChapter(access: String?): SChapter = SChapter.create().apply {
         url = issueId.toString()
-        val label = listOfNotNull(issueNumber, title).joinToString(" ").ifBlank { "Issue $issueId" }
+        val label = listOfNotNull(issueNumber, title).joinToString(" ").ifBlank { "Issue #$issueId" }
         // Mark issues the account can't open (e.g. NOT_SUBSCRIBED).
-        name = if (accessState == "NOT_SUBSCRIBED") "🔒 $label" else label
-        chapterNumber = issueNumber?.removePrefix("#")?.toFloatOrNull() ?: -1f
+        name = if (access == "NOT_SUBSCRIBED") "🔒 $label" else label
+        // -2 marks the number unknown so the app doesn't read a chapter number from the title.
+        chapterNumber = issueNumber?.let { ISSUE_NUMBER_REGEX.find(it)?.value?.toFloatOrNull() } ?: -2f
         dateUpload = dateFormat.tryParseDate(publicationDate)
     }
 
@@ -211,7 +223,9 @@ abstract class MarvelComics : KeiSource() {
 
     companion object {
         private const val LIMIT = 20
+        private const val CONCURRENCY = 8
         private const val PREF_DEVICE_ID = "pref_device_id"
+        private val ISSUE_NUMBER_REGEX = Regex("""\d+(\.\d+)?""")
 
         private val SORTS = listOf(
             "A-Z" to "A_TO_Z",
