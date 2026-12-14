@@ -20,10 +20,7 @@ import keiyoushi.utils.tryParseDate
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.jsonObject
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Interceptor
@@ -57,7 +54,6 @@ abstract class MarvelComics : KeiSource() {
     // reading also needs the logged-in session cookie. The server rejects requests without these.
     private fun apiHeaders(chain: Interceptor.Chain): Response {
         val request = chain.request()
-        if (request.url.host.startsWith("dcp-content")) return imageDiagnostics(chain)
         if (request.url.host != apiHost) return chain.proceed(request)
         val builder = request.newBuilder()
             .header("D-Comics-Client-Platform", "Web")
@@ -75,19 +71,6 @@ abstract class MarvelComics : KeiSource() {
         builder.header("D-Comics-Device-Id", cookies["d-comics-device-id"]?.decoded() ?: deviceId)
         cookies["D-Comics-Token"]?.decoded()?.takeIf { it.isNotEmpty() }?.let { builder.header("D-Comics-Token", it) }
         return chain.proceed(builder.build())
-    }
-
-    // TEMP: explain image 403s so we can tell a missing token from an expired or rejected one.
-    private fun imageDiagnostics(chain: Interceptor.Chain): Response {
-        val request = chain.request()
-        val response = chain.proceed(request)
-        if (response.code != 403) return response
-        response.close()
-        val token = request.url.queryParameter("__token__")
-        val exp = token?.split("~")?.firstOrNull { it.startsWith("exp=") }?.substringAfter("=")?.toLongOrNull()
-        val left = exp?.let { it - System.currentTimeMillis() / 1000 }
-        val keys = token?.split("~")?.joinToString(",") { it.substringBefore("=") }
-        throw IOException("Image 403: token=${if (token == null) "MISSING" else "present[$keys]"} expiresIn=${left ?: "?"}s query=${request.url.encodedQuery?.length ?: 0}ch")
     }
 
     private fun traceparent(): String = "00-${randomHex(32)}-${randomHex(16)}-01"
@@ -247,31 +230,7 @@ abstract class MarvelComics : KeiSource() {
         return pages.mapIndexed { i, url -> Page(i, imageUrl = url) }
     }
 
-    private suspend fun fetchViewer(id: String): ViewerResponse {
-        val text = client.get("$apiUrl/viewer/issues/$id", headers, Fetch.XHR, ensureSuccess = false).body.string()
-        // TEMP: report the viewer's shape when it returns pages but no usable image token.
-        val data = runCatching { Json.parseToJsonElement(text).jsonObject["data"]?.jsonObject }.getOrNull()
-        if (data != null) {
-            val token = data["imageToken"]
-            val enabled = data["imageTokenEnabled"]
-            val tokenText = (token as? JsonPrimitive)?.takeIf { it.isString }?.content.orEmpty()
-            if (enabled?.toString() != "true" || tokenText.isEmpty()) {
-                throw IOException(
-                    "Viewer: keys=${data.keys} imageTokenEnabled=$enabled imageToken=" +
-                        (
-                            if (token == null) {
-                                "absent"
-                            } else if (tokenText.isEmpty()) {
-                                "empty/${token::class.simpleName}"
-                            } else {
-                                "len${tokenText.length}"
-                            }
-                            ),
-                )
-            }
-        }
-        return text.parseAs<ViewerResponse>()
-    }
+    private suspend fun fetchViewer(id: String): ViewerResponse = client.get("$apiUrl/viewer/issues/$id", headers, Fetch.XHR, ensureSuccess = false).parseAs<ViewerResponse>()
 
     // Filters
 
