@@ -60,6 +60,12 @@ class IssueDto(
 @Serializable
 class ViewerResponse(
     val data: ViewerData? = null,
+    val error: ApiError? = null,
+)
+
+@Serializable
+class ApiError(
+    val code: String? = null,
 )
 
 @Serializable

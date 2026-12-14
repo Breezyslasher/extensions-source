@@ -6,6 +6,7 @@ import eu.kanade.tachiyomi.source.model.FilterList
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
+import keiyoushi.network.post
 import keiyoushi.source.KeiSource
 import keiyoushi.source.model.MangasPage
 import keiyoushi.source.model.Page
@@ -24,6 +25,7 @@ import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import java.io.IOException
 import java.net.URLDecoder
@@ -215,12 +217,18 @@ abstract class MarvelComics : KeiSource() {
     // Pages
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
-        val response = client.get("$apiUrl/viewer/issues/${chapter.url}", headers, Fetch.XHR, ensureSuccess = false)
-        val body = response.parseAs<ViewerResponse>()
+        var body = fetchViewer(chapter.url)
+        if (body.data == null && body.error?.code?.startsWith("VWR_") == true) {
+            // The viewer only serves devices registered to the account, as the site does before reading.
+            client.post("$apiUrl/devices/permission", headers, Fetch.XHR, "".toRequestBody(null), ensureSuccess = false).close()
+            body = fetchViewer(chapter.url)
+        }
         val pages = body.data?.pages?.map { it.imageUrl }
-            ?: throw IOException("This issue isn't readable on your account. Log in with the WebView button and make sure your subscription covers it.")
+            ?: throw IOException("Can't open this issue (${body.error?.code ?: "unknown error"}). Log in with the WebView button and make sure your subscription covers it.")
         return pages.mapIndexed { i, url -> Page(i, imageUrl = url) }
     }
+
+    private suspend fun fetchViewer(id: String): ViewerResponse = client.get("$apiUrl/viewer/issues/$id", headers, Fetch.XHR, ensureSuccess = false).parseAs<ViewerResponse>()
 
     // Filters
 
