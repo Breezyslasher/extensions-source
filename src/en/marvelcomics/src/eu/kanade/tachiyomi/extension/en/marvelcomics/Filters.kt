@@ -1,6 +1,7 @@
 package eu.kanade.tachiyomi.extension.en.marvelcomics
 
 import eu.kanade.tachiyomi.source.model.Filter
+import java.time.Year
 
 // What an entry is. Series keep plain numeric urls so existing library entries stay valid.
 enum class Kind(val label: String, val path: String, val prefix: String) {
@@ -31,9 +32,13 @@ class BrandFilter : Filter.Group<BrandCheckBox>("Brand", BRANDS.map { (name, id)
 
 class CreatorFilter : Filter.Text("Creator name")
 
-class YearFromFilter : Filter.Text("Published from year")
+open class YearFilter(name: String) : Filter.Select<String>(name, (listOf("Any") + YEARS.map(Int::toString)).toTypedArray()) {
+    val selectedYear: Int? get() = if (state == 0) null else YEARS[state - 1]
+}
 
-class YearToFilter : Filter.Text("Published to year")
+class YearFromFilter : YearFilter("Published from")
+
+class YearToFilter : YearFilter("Published to")
 
 val SORTS = listOf(
     "A-Z" to "A_TO_Z",
@@ -48,3 +53,5 @@ private val BRANDS = listOf(
     "20th Century Studios" to 2,
     "Disney" to 4,
 )
+
+private val YEARS = (Year.now().value + 1 downTo 1939).toList()

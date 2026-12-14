@@ -140,13 +140,8 @@ abstract class MarvelComics : KeiSource() {
             ?.let { put("brandIds", it.joinToString(",")) }
         filters.firstInstanceOrNull<CreatorFilter>()?.state?.trim()?.takeIf { it.isNotEmpty() }
             ?.let { put("creatorIds", creatorId(it).toString()) }
-        filters.firstInstanceOrNull<YearFromFilter>()?.state?.let(::year)?.let { put("publicationDateFrom", "$it-01-01") }
-        filters.firstInstanceOrNull<YearToFilter>()?.state?.let(::year)?.let { put("publicationDateTo", "$it-12-31") }
-    }
-
-    private fun year(text: String): Int? {
-        val value = text.trim().ifEmpty { return null }
-        return value.toIntOrNull()?.takeIf { it in 1900..2100 } ?: throw IOException("\"$value\" isn't a year, e.g. 2015.")
+        filters.firstInstanceOrNull<YearFromFilter>()?.selectedYear?.let { put("publicationDateFrom", "$it-01-01") }
+        filters.firstInstanceOrNull<YearToFilter>()?.selectedYear?.let { put("publicationDateTo", "$it-12-31") }
     }
 
     // The API filters by creator id; resolve the typed name to the site's best match once per name.
