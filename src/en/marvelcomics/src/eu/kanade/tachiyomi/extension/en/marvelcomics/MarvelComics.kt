@@ -15,6 +15,7 @@ import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
+import keiyoushi.utils.runWebView
 import keiyoushi.utils.tryParseDate
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -29,6 +30,8 @@ import java.io.IOException
 import java.net.URLDecoder
 import java.time.format.DateTimeFormatter
 import java.util.UUID
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 
 @Source
 abstract class MarvelComics : KeiSource() {
@@ -88,7 +91,65 @@ abstract class MarvelComics : KeiSource() {
 
     // Popular (alphabetical catalog) & Latest (newest first)
 
-    override suspend fun getPopularMangaList(page: Int): MangasPage = browse(page, "A_TO_Z")
+    override suspend fun getPopularMangaList(page: Int): MangasPage = diagnostics()
+
+    // TEMP diagnostic: the Popular tab reports what the extension can actually see of the login,
+    // both from the shared cookie store and from the live logged-in page via a headless WebView.
+    private suspend fun diagnostics(): MangasPage {
+        fun entry(line: String) = SManga.create().apply {
+            url = "/diag"
+            title = line
+        }
+        val lines = ArrayList<String>()
+
+        val native = try {
+            CookieManager.getInstance().getCookie(baseUrl).orEmpty()
+        } catch (e: Exception) {
+            "ERR ${e.message}"
+        }
+        val nativeNames = native.split(";").mapNotNull { it.trim().substringBefore("=").ifBlank { null } }
+        lines += "NATIVE cookies (${nativeNames.size}): ${nativeNames.joinToString(", ").ifBlank { "none" }}"
+        lines += "NATIVE D-Comics-Token cookie: ${if (nativeNames.any { it.equals("D-Comics-Token", true) }) "YES" else "no"}"
+        lines += "NATIVE d-comics-auth-token cookie: ${if (nativeNames.any { it.equals("d-comics-auth-token", true) }) "YES" else "no"}"
+        lines += "NATIVE any JWT-shaped cookie: ${if (native.split(";").any { JWT_REGEX.containsMatchIn(it) }) "YES" else "no"}"
+
+        val js = """
+            (function(){
+              function jwt(v){return /eyJ[\w-]+\.[\w-]+\.[\w-]+/.test(v||'')}
+              var ck=document.cookie.split(';').map(function(c){return c.trim().split('=')[0]}).filter(Boolean);
+              var ss=[],ls=[];
+              try{for(var i=0;i<sessionStorage.length;i++){var k=sessionStorage.key(i);ss.push(k+(jwt(sessionStorage.getItem(k))?'*JWT':''))}}catch(e){}
+              try{for(var j=0;j<localStorage.length;j++){var m=localStorage.key(j);ls.push(m+(jwt(localStorage.getItem(m))?'*JWT':''))}}catch(e){}
+              var tok=document.cookie.match(/D-Comics-Token=([^;]*)/);
+              return 'URL='+location.href+'///CKTOKEN='+(tok?'YES':'no')+'///COOKIES='+ck.join(', ')+'///SESSION='+ss.join(', ')+'///LOCAL='+ls.join(', ');
+            })()
+        """.trimIndent()
+
+        val live = try {
+            runWebView<String>(timeout = 28.seconds) {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                blockImages = true
+                loadUrl(baseUrl)
+                var tries = 0
+                var last = "null"
+                poll(1500.milliseconds) {
+                    evaluateJs(js) { r ->
+                        if (r != null && r != "null") last = r
+                        if ((r?.contains("CKTOKEN=YES") == true) || (r?.contains("*JWT") == true) || ++tries >= 8) {
+                            resolve(last)
+                        }
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            "WEBVIEW ERR: ${e.message}"
+        }
+        val decoded = live.removeSurrounding("\"").replace("\\/", "/").replace("\\\"", "\"").replace("\\\\", "\\")
+        decoded.split("///").forEach { lines += "LIVE $it" }
+
+        return MangasPage(lines.map(::entry), false)
+    }
 
     override suspend fun getLatestMangaList(page: Int): MangasPage = browse(page, "NEWEST_FIRST")
 
