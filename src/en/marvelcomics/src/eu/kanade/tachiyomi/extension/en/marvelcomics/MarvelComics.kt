@@ -217,7 +217,7 @@ abstract class MarvelComics : KeiSource() {
     override suspend fun getPageList(chapter: SChapter): List<Page> {
         val response = client.get("$apiUrl/viewer/issues/${chapter.url}", headers, Fetch.XHR, ensureSuccess = false)
         val body = response.parseAs<ViewerResponse>()
-        val pages = body.data?.pages?.mapNotNull { it.image }
+        val pages = body.data?.pages?.map { it.imageUrl }
             ?: throw IOException("This issue isn't readable on your account. Log in with the WebView button and make sure your subscription covers it.")
         return pages.mapIndexed { i, url -> Page(i, imageUrl = url) }
     }

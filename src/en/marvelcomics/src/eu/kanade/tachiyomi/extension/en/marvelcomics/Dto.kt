@@ -64,16 +64,21 @@ class ViewerResponse(
 
 @Serializable
 class ViewerData(
+    private val horizontal: ViewerPages? = null,
+    private val vertical: ViewerPages? = null,
+) {
+    val pages: List<PageDto>? get() = (horizontal ?: vertical)?.pages
+}
+
+@Serializable
+class ViewerPages(
     val pages: List<PageDto> = emptyList(),
 )
 
 @Serializable
 class PageDto(
-    val url: String? = null,
-    val imageUrl: String? = null,
-) {
-    val image: String? get() = imageUrl ?: url
-}
+    val imageUrl: String,
+)
 
 @Serializable
 class IssueDetailResponse(
