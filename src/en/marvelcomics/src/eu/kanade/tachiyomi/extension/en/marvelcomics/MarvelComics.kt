@@ -194,7 +194,8 @@ abstract class MarvelComics : KeiSource() {
         description = this@toSManga.description
         thumbnailUrl = this@toSManga.thumbnailUrl
         author = creators.joinToString()
-        genre = if (viewerType != null && viewerType != "HORIZONTAL") "Long Strip" else null
+        // Infinity Comics scroll vertically; MIXED series also hold page-based issues, so only VERTICAL is tagged.
+        genre = if (viewerType == "VERTICAL") "Webtoon, Long Strip" else null
         status = when (this@toSManga.status) {
             "ONGOING" -> SManga.Status.ONGOING
             "COMPLETED" -> SManga.Status.COMPLETED
