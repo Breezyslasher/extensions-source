@@ -23,6 +23,7 @@ import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Response
 import java.io.IOException
+import java.net.URLDecoder
 import java.time.format.DateTimeFormatter
 import java.util.UUID
 
@@ -55,7 +56,10 @@ abstract class MarvelComics : KeiSource() {
             .header("D-Comics-Timezone", "UTC")
             .header("Accept-Language", "en")
             .header("traceparent", traceparent())
-        sessionCookie().takeIf { it.isNotEmpty() }?.let { builder.header("Cookie", it) }
+        val cookies = sessionCookie()
+        cookies.takeIf { it.isNotEmpty() }?.let { builder.header("Cookie", it) }
+        // The site stores the auth token in a D-Comics-Token cookie and resends it as a header; the API reads the header.
+        authToken(cookies)?.let { builder.header("D-Comics-Token", it) }
         return chain.proceed(builder.build())
     }
 
@@ -68,6 +72,13 @@ abstract class MarvelComics : KeiSource() {
     } catch (_: Exception) {
         ""
     }
+
+    private fun authToken(cookies: String): String? = cookies.split(";")
+        .map { it.trim() }
+        .firstOrNull { it.startsWith("D-Comics-Token=") }
+        ?.substringAfter("=")
+        ?.let { URLDecoder.decode(it, "UTF-8") }
+        ?.takeIf { it.isNotEmpty() }
 
     // Popular (alphabetical catalog) & Latest (newest first)
 
