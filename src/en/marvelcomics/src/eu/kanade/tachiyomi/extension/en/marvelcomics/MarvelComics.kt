@@ -20,7 +20,10 @@ import keiyoushi.utils.tryParseDate
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Interceptor
@@ -244,7 +247,31 @@ abstract class MarvelComics : KeiSource() {
         return pages.mapIndexed { i, url -> Page(i, imageUrl = url) }
     }
 
-    private suspend fun fetchViewer(id: String): ViewerResponse = client.get("$apiUrl/viewer/issues/$id", headers, Fetch.XHR, ensureSuccess = false).parseAs<ViewerResponse>()
+    private suspend fun fetchViewer(id: String): ViewerResponse {
+        val text = client.get("$apiUrl/viewer/issues/$id", headers, Fetch.XHR, ensureSuccess = false).body.string()
+        // TEMP: report the viewer's shape when it returns pages but no usable image token.
+        val data = runCatching { Json.parseToJsonElement(text).jsonObject["data"]?.jsonObject }.getOrNull()
+        if (data != null) {
+            val token = data["imageToken"]
+            val enabled = data["imageTokenEnabled"]
+            val tokenText = (token as? JsonPrimitive)?.takeIf { it.isString }?.content.orEmpty()
+            if (enabled?.toString() != "true" || tokenText.isEmpty()) {
+                throw IOException(
+                    "Viewer: keys=${data.keys} imageTokenEnabled=$enabled imageToken=" +
+                        (
+                            if (token == null) {
+                                "absent"
+                            } else if (tokenText.isEmpty()) {
+                                "empty/${token::class.simpleName}"
+                            } else {
+                                "len${tokenText.length}"
+                            }
+                            ),
+                )
+            }
+        }
+        return text.parseAs<ViewerResponse>()
+    }
 
     // Filters
 
